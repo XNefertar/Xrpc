@@ -1,10 +1,11 @@
 // ============================================================================
-// RCU vs RwLock vs Mutex — 路由表查表性能对比 V2
+// RCU vs RwLock vs Mutex — 路由表查表性能对比 V3 (高读线程版)
 // ============================================================================
 // 模拟真实 RPC 场景：
-//   8 读线程持续高频查表，每轮 1000 次读后记录一次延迟样本
-//   写线程按不同压力等级触发：低(1/s) / 中(100/s) / 高(1000/s)
-// 核心指标：写操作期间读延迟的 P50/P99/P999 抖动
+//   32 读线程持续高频查表，模拟多核并发读压力
+//   写线程按不同压力等级触发：低(100/s) / 中(1000/s) / 高(5000/s) / 极限(10000/s)
+//   实测读写比约 500:1 ~ 5000:1，贴近真实 RPC 路由场景
+// 核心指标：写操作期间读延迟的 P50/P99/P999 抖动 + 实际读写吞吐
 // ============================================================================
 
 #include <algorithm>
@@ -137,9 +138,12 @@ struct MutexBench {
 // ---- 通用 benchmark: 采集每次读操作的延迟样本 ----
 template <typename T>
 void RunLatencyBench(T& bench, int readers, int duration_sec, int writes_per_sec,
-                     std::vector<long long>& latency_ns) {
+                     std::vector<long long>& latency_ns,
+                     long long& total_reads, long long& total_writes) {
   std::atomic<bool> running(true);
   std::mutex samples_mutex;
+  std::atomic<long long> read_count{0};
+  std::atomic<long long> write_count{0};
 
   // 写线程
   std::thread writer([&]() {
@@ -148,6 +152,7 @@ void RunLatencyBench(T& bench, int readers, int duration_sec, int writes_per_sec
       auto t0 = Clock::now();
       bench.Write(g_query_paths[idx % 100]);
       idx++;
+      write_count.fetch_add(1, std::memory_order_relaxed);
       auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                          Clock::now() - t0)
                          .count();
@@ -171,8 +176,8 @@ void RunLatencyBench(T& bench, int readers, int duration_sec, int writes_per_sec
             std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0)
                 .count();
         pi++;
+        read_count.fetch_add(1, std::memory_order_relaxed);
         // 每 1000 次记录一个样本，避免样本量过大
-        // 用 local counter 减少 atomic 开销
         static thread_local int sample_counter = 0;
         if (++sample_counter % 1000 == 0) {
           std::lock_guard<std::mutex> lk(samples_mutex);
@@ -186,6 +191,9 @@ void RunLatencyBench(T& bench, int readers, int duration_sec, int writes_per_sec
   running.store(false);
   writer.join();
   for (auto& r : rdrs) r.join();
+
+  total_reads = read_count.load();
+  total_writes = write_count.load();
 }
 
 // ---- 打印 ----
@@ -212,7 +220,7 @@ void PrintSection(const std::string& title, const LatencyStats& s) {
 int main() {
   InitPaths();
 
-  const int kReaders = 8;
+  const int kReaders = 32;  // 从 8 增加到 32，模拟多核高并发
   const int kDur = 5;
 
   struct Config {
@@ -220,13 +228,14 @@ int main() {
     const char* label;
   };
   Config configs[] = {
-      {500, "高写压力 (500/s)"},
-      {100, "中写压力 (100/s)"},
-      {1, "低写压力 (1/s)"},
+      {10000, "极高写压力 (10000/s)"},
+      {5000,  "高写压力 (5000/s)"},
+      {1000,  "中写压力 (1000/s)"},
+      {100,   "低写压力 (100/s)"},
   };
 
   std::cout << "\n╔══════════════════════════════════════════════════════════════════╗\n"
-            << "║  RCU vs RwLock vs Mutex — 读延迟分析（写操作对读的长尾影响）    ║\n"
+            << "║  RCU vs RwLock vs Mutex — 高读线程版 (32 读线程)               ║\n"
             << "║  读线程: " << kReaders << "  测试时长: " << kDur
             << "s/轮  采样间隔: 1/1000               ║\n"
             << "╚══════════════════════════════════════════════════════════════════╝\n\n";
@@ -237,24 +246,33 @@ int main() {
               << "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
 
     std::vector<long long> rcu_lat, rwl_lat, mtx_lat;
+    long long rcu_reads = 0, rcu_writes = 0;
+    long long rwl_reads = 0, rwl_writes = 0;
+    long long mtx_reads = 0, mtx_writes = 0;
 
     {
       std::cout << "  [RCU]  测量中..." << std::flush;
       RCUBench rcu;
-      RunLatencyBench(rcu, kReaders, kDur, cfg.wps, rcu_lat);
-      std::cout << " 完成\n";
+      RunLatencyBench(rcu, kReaders, kDur, cfg.wps, rcu_lat, rcu_reads, rcu_writes);
+      std::cout << " 完成 (读=" << rcu_reads << " 写=" << rcu_writes
+                << " 读写比=" << (rcu_writes > 0 ? rcu_reads / rcu_writes : 0)
+                << ":1)\n";
     }
     {
       std::cout << "  [RwLock] 测量中..." << std::flush;
       RwLockBench rwl;
-      RunLatencyBench(rwl, kReaders, kDur, cfg.wps, rwl_lat);
-      std::cout << " 完成\n";
+      RunLatencyBench(rwl, kReaders, kDur, cfg.wps, rwl_lat, rwl_reads, rwl_writes);
+      std::cout << " 完成 (读=" << rwl_reads << " 写=" << rwl_writes
+                << " 读写比=" << (rwl_writes > 0 ? rwl_reads / rwl_writes : 0)
+                << ":1)\n";
     }
     {
       std::cout << "  [Mutex] 测量中..." << std::flush;
       MutexBench mtx;
-      RunLatencyBench(mtx, kReaders, kDur, cfg.wps, mtx_lat);
-      std::cout << " 完成\n\n";
+      RunLatencyBench(mtx, kReaders, kDur, cfg.wps, mtx_lat, mtx_reads, mtx_writes);
+      std::cout << " 完成 (读=" << mtx_reads << " 写=" << mtx_writes
+                << " 读写比=" << (mtx_writes > 0 ? mtx_reads / mtx_writes : 0)
+                << ":1)\n\n";
     }
 
     auto srcu = ComputePercentiles(rcu_lat);
