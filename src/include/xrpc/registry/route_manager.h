@@ -19,7 +19,7 @@ class RouteManager {
  private:
   RouteManager() : _curRouteTable(std::make_shared<RouteTable>()) {}
   std::shared_ptr<const RouteTable> _curRouteTable;
-  ZookeeperClient* _zkClient;
+  // 仅保存由调用方保证生命周期的 ZK 句柄；当前实现不缓存裸指针。
   std::mutex _writeMutex;
 
  public:

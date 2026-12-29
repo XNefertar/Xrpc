@@ -10,8 +10,7 @@ void NoncontiguousBuffer::Append(const void* data, size_t len) {
   // 尝试追加到最后一个 Block（避免碎片）
   if (!blocks_.empty()) {
     Block& last = blocks_.back();
-    size_t remaining = last.data.size() - (last.offset + last.data.size() - last.offset);
-    // 简化: 如果最后 block 还没被读过, 就地扩容
+    // 如果最后 block 还没被读过, 就地扩容
     if (last.offset == 0 && last.data.size() < 4096) {
       size_t old_size = last.data.size();
       last.data.resize(old_size + len);
@@ -72,6 +71,7 @@ void NoncontiguousBuffer::Skip(size_t len) {
 }
 
 std::string NoncontiguousBuffer::ToString() const {
+  if (readable_ == 0) return {};
   std::string result;
   result.resize(readable_);
   Peek(&result[0], readable_);

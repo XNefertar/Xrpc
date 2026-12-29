@@ -1,7 +1,7 @@
 #include <iostream>
 #include <string>
 
-#include "../user.pb.h"
+#include "user.pb.h"
 #include "xrpc/common/application.h"
 #include "xrpc/rpc/server.h"
 

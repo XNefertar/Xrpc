@@ -20,7 +20,7 @@
 
 #include "xrpc/common/logger.h"
 
-#include "../user.pb.h"
+#include "user.pb.h"
 #include "xrpc/monitor/runtime_stats.h"
 #include "xrpc/rpc/channel.h"
 #include "xrpc/rpc/controller.h"

@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <cstring>
+#include <limits>
 
 #include "xrpc/codec/noncontiguous_buffer.h"
 #include "xrpc/codec/protocol_message.h"
@@ -15,89 +16,97 @@ using xrpc::kCodecParseError;
 using xrpc::kCodecSerializeError;
 using xrpc::kMaxFrameSize;
 
-// ============================================================================
-// LegacyServerCodec 实现
-// ============================================================================
-// 线缆格式: [4B TotalLen][4B HeaderLen][RpcHeader][Body]
-// 所有多字节字段使用网络字节序 (Big Endian)
 
 int LegacyServerCodec::CheckAndPick(const ConnectionPtr& /*conn*/,
-                                     const NoncontiguousBuffer& in,
-                                     std::any& /*metadata*/) {
-  // 至少需要 4 字节读出 TotalLen
+                                    const NoncontiguousBuffer& in,
+                                    std::any& /*metadata*/) {
   if (in.ReadableBytes() < 4) {
-    return 0;  // 数据不够
+    return 0;
   }
-
-  uint32_t total_len_be = 0;
-  in.Peek(&total_len_be, 4);
-  total_len_be = ntohl(total_len_be);
-
-  // 上限校验（防攻击）
-  if (total_len_be > kMaxFrameSize) {
-    return kCodecOversized;
-  }
-  if (total_len_be < 4) {
-    return kCodecParseError;  // 最小帧至少 4B 长度头
-  }
-
-  // 检查整帧是否到齐 (4B 长度头 + total_len 字节 payload)
-  if (in.ReadableBytes() < 4 + total_len_be) {
-    return 0;  // 半包，等待更多数据
-  }
-
-  return 4 + total_len_be;  // 完整帧大小
-}
-
-int LegacyServerCodec::ZeroCopyDecode(const ConnectionPtr& /*conn*/,
-                                       NoncontiguousBuffer& in,
-                                       ProtocolMessage& msg) {
-  msg.Reset();
-  msg.version = ProtocolVersion::kLegacy;
-
-  // 1. 读 TotalLen
   uint32_t total_len_be = 0;
   in.Peek(&total_len_be, 4);
   uint32_t total_len = ntohl(total_len_be);
 
-  // 2. 读 HeaderLen
+  if (total_len < 4 || total_len > kMaxFrameSize) {
+    return total_len > kMaxFrameSize ? kCodecOversized : kCodecParseError;
+  }
+  if (in.ReadableBytes() < 8) {
+    return 0;  // 需要 HeaderLen
+  }
   uint32_t header_len_be = 0;
-  in.Peek(&header_len_be, 4, /*offset=*/4);
+  in.Peek(&header_len_be, 4, 4);
+  uint32_t header_len = ntohl(header_len_be);
+  if (header_len > total_len - 4) {
+    return kCodecParseError;
+  }
+  if (in.ReadableBytes() < 4 + static_cast<size_t>(total_len)) {
+    return 0;
+  }
+  return static_cast<int>(4 + total_len);
+}
+
+int LegacyServerCodec::ZeroCopyDecode(const ConnectionPtr& /*conn*/,
+                                      NoncontiguousBuffer& in,
+                                      ProtocolMessage& msg) {
+  msg.Reset();
+  msg.version = ProtocolVersion::kLegacy;
+
+  if (in.ReadableBytes() < 8) {
+    return kCodecIncomplete;
+  }
+  uint32_t total_len_be = 0;
+  uint32_t header_len_be = 0;
+  in.Peek(&total_len_be, 4, 0);
+  in.Peek(&header_len_be, 4, 4);
+  uint32_t total_len = ntohl(total_len_be);
   uint32_t header_len = ntohl(header_len_be);
 
-  // 3. 读 Header (RpcHeader protobuf)
+  if (total_len < 4) return kCodecParseError;
+  if (total_len > kMaxFrameSize) return kCodecOversized;
+  if (header_len > total_len - 4) return kCodecParseError;
+  if (static_cast<size_t>(total_len) + 4 > in.ReadableBytes()) {
+    return kCodecIncomplete;
+  }
+
   std::string header_bytes(header_len, '\0');
-  in.Peek(&header_bytes[0], header_len, /*offset=*/8);
+  if (header_len > 0 && in.Peek(&header_bytes[0], header_len, 8) != header_len) {
+    return kCodecParseError;
+  }
 
   xrpc::RpcHeader rpc_header;
   if (!rpc_header.ParseFromString(header_bytes)) {
     return kCodecParseError;
   }
 
-  msg.service_name = rpc_header.service_name();
-  msg.method_name  = rpc_header.method_name();
-  msg.args_size    = rpc_header.args_size();
-
-  // 4. 读 Body
   size_t body_len = total_len - 4 - header_len;
+  if (body_len > kMaxFrameSize) return kCodecOversized;
   if (body_len > 0) {
     msg.body.resize(body_len);
-    in.Peek(&msg.body[0], body_len, /*offset=*/8 + header_len);
+    if (in.Peek(&msg.body[0], body_len, 8 + header_len) != body_len) {
+      return kCodecParseError;
+    }
+  }
+  if (rpc_header.args_size() > body_len) {
+    return kCodecParseError;
   }
 
-  // 5. 消耗整帧
-  in.Skip(4 + total_len);
+  msg.service_name = rpc_header.service_name();
+  msg.method_name = rpc_header.method_name();
+  msg.args_size = rpc_header.args_size();
+
+  in.Skip(4 + static_cast<size_t>(total_len));
   return kCodecOk;
 }
 
 int LegacyServerCodec::ZeroCopyEncode(const ConnectionPtr& /*conn*/,
-                                       ProtocolMessage& msg,
-                                       NoncontiguousBuffer& out) {
-  // 服务端编码响应: [4B TotalLen][Body]
-  uint32_t body_len = msg.body.size();
-  uint32_t total_len = body_len;                 // 老协议响应: total_len = body_len
-  uint32_t net_total = htonl(total_len);
-
+                                      ProtocolMessage& msg,
+                                      NoncontiguousBuffer& out) {
+  if (msg.body.size() > kMaxFrameSize ||
+      msg.body.size() > std::numeric_limits<uint32_t>::max()) {
+    return kCodecOversized;
+  }
+  uint32_t body_len = static_cast<uint32_t>(msg.body.size());
+  uint32_t net_total = htonl(body_len);
   out.Append(&net_total, 4);
   if (body_len > 0) {
     out.Append(msg.body.data(), body_len);
@@ -105,35 +114,41 @@ int LegacyServerCodec::ZeroCopyEncode(const ConnectionPtr& /*conn*/,
   return kCodecOk;
 }
 
-// ============================================================================
-// LegacyClientCodec 实现
-// ============================================================================
-
 int LegacyClientCodec::ZeroCopyEncode(const ClientContext& ctx,
-                                       ProtocolMessage& msg,
-                                       NoncontiguousBuffer& out) {
+                                      ProtocolMessage& msg,
+                                      NoncontiguousBuffer& out) {
   msg.version = ProtocolVersion::kLegacy;
 
-  // 1. 构建 RpcHeader
+  if (msg.body.size() > kMaxFrameSize) {
+    return kCodecOversized;
+  }
   xrpc::RpcHeader rpc_header;
-  rpc_header.set_service_name(msg.service_name.empty() ? ctx.service_name : msg.service_name);
-  rpc_header.set_method_name(msg.method_name.empty() ? ctx.method_name : msg.method_name);
-  rpc_header.set_args_size(msg.body.size());
+  rpc_header.set_service_name(msg.service_name.empty() ? ctx.service_name
+                                                       : msg.service_name);
+  rpc_header.set_method_name(msg.method_name.empty() ? ctx.method_name
+                                                     : msg.method_name);
+  rpc_header.set_args_size(static_cast<uint32_t>(msg.body.size()));
 
   std::string header_str;
   if (!rpc_header.SerializeToString(&header_str)) {
     return kCodecSerializeError;
   }
+  if (header_str.size() > kMaxFrameSize ||
+      header_str.size() > std::numeric_limits<uint32_t>::max()) {
+    return kCodecOversized;
+  }
+  size_t total_len_sz = 4 + header_str.size() + msg.body.size();
+  if (total_len_sz > kMaxFrameSize ||
+      total_len_sz > std::numeric_limits<uint32_t>::max()) {
+    return kCodecOversized;
+  }
 
-  // 2. 计算长度并写入
-  // 格式: [4B TotalLen] [4B HeaderLen] [Header] [Body]
-  uint32_t header_len = header_str.size();
-  uint32_t total_len  = 4 + header_len + msg.body.size();
-
-  uint32_t net_total  = htonl(total_len);
+  uint32_t header_len = static_cast<uint32_t>(header_str.size());
+  uint32_t total_len = static_cast<uint32_t>(total_len_sz);
+  uint32_t net_total = htonl(total_len);
   uint32_t net_header = htonl(header_len);
 
-  out.Append(&net_total,  4);
+  out.Append(&net_total, 4);
   out.Append(&net_header, 4);
   out.Append(header_str);
   if (!msg.body.empty()) {
@@ -143,27 +158,26 @@ int LegacyClientCodec::ZeroCopyEncode(const ClientContext& ctx,
 }
 
 int LegacyClientCodec::ZeroCopyDecode(const ClientContextPtr& /*ctx*/,
-                                       NoncontiguousBuffer& in,
-                                       ProtocolMessage& msg) {
+                                      NoncontiguousBuffer& in,
+                                      ProtocolMessage& msg) {
   msg.Reset();
   msg.version = ProtocolVersion::kLegacy;
+  msg.message_type = MessageType::kResponse;
 
-  // 客户端解码响应: [4B TotalLen][Body]
   if (in.ReadableBytes() < 4) {
     return kCodecIncomplete;
   }
-
   uint32_t total_len_be = 0;
   in.Peek(&total_len_be, 4);
   uint32_t total_len = ntohl(total_len_be);
-
   if (total_len > kMaxFrameSize) return kCodecOversized;
-  if (in.ReadableBytes() < 4 + total_len) return kCodecIncomplete;
-
+  if (in.ReadableBytes() < 4 + static_cast<size_t>(total_len)) {
+    return kCodecIncomplete;
+  }
   msg.body.resize(total_len);
-  in.Peek(&msg.body[0], total_len, /*offset=*/4);
-  msg.message_type = MessageType::kResponse;
-
-  in.Skip(4 + total_len);
+  if (total_len > 0 && in.Peek(&msg.body[0], total_len, 4) != total_len) {
+    return kCodecParseError;
+  }
+  in.Skip(4 + static_cast<size_t>(total_len));
   return kCodecOk;
 }

@@ -22,6 +22,7 @@ struct ClientContext {
   std::string caller;
   std::string caller_app;
   uint32_t    timeout_ms = 1000;
+  uint64_t    request_id = 0;
 };
 using ClientContextPtr = std::shared_ptr<ClientContext>;
 

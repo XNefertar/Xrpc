@@ -13,15 +13,9 @@
 #include <string>
 #include <unordered_map>
 
-#include "xrpc/codec/codec.h"
-
-// 前向声明
-class ZookeeperClient;
-
-// RPC 服务端，负责发布 RPC 服务、接收和处理 RPC 请求
 class RpcServer {
  public:
-  // 注册 protobuf Service 对象，发布其 RPC 方法
+  RpcServer();
   void NotifyService(google::protobuf::Service* service);
   ~RpcServer();
 
@@ -29,6 +23,8 @@ class RpcServer {
   void Run();
 
  private:
+  struct Impl;
+
   muduo::net::EventLoop event_loop;
 
   struct ServiceInfo {
@@ -37,17 +33,12 @@ class RpcServer {
         method_map;
   };
 
-  // 保存已注册的服务对象和 RPC 方法
   std::unordered_map<std::string, ServiceInfo> service_map;
-
-  // Codec 层：自动检测协议版本并解码/编码
-  std::unique_ptr<ServerCodec> _serverCodec;
+  std::unique_ptr<Impl> impl_;
 
   void OnConnection(const muduo::net::TcpConnectionPtr& conn);
   void OnMessage(const muduo::net::TcpConnectionPtr& conn,
                  muduo::net::Buffer* buffer, muduo::Timestamp receive_time);
-  void SendRpcResponse(const muduo::net::TcpConnectionPtr& conn,
-                       google::protobuf::Message* response);
 };
 
 #endif  // XRPC_RPC_SERVER_H_

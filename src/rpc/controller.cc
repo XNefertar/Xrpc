@@ -1,30 +1,65 @@
 #include "xrpc/rpc/controller.h"
 
-// 构造函数，初始化控制器状态
-Controller::Controller() {
-  m_failed = false;
-  m_errText = "";
-}
+Controller::Controller() = default;
 
-// 重置控制器状态
 void Controller::Reset() {
-  m_failed = false;
-  m_errText = "";
+  m_failed.store(false, std::memory_order_release);
+  m_canceled.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_errText.clear();
+  m_cancel_callback = nullptr;
+  m_cancel_callback_called = false;
 }
 
-// 判断当前 RPC 调用是否失败
-bool Controller::Failed() const { return m_failed; }
+bool Controller::Failed() const {
+  return m_failed.load(std::memory_order_acquire);
+}
 
-// 获取错误信息
-std::string Controller::ErrorText() const { return m_errText; }
+std::string Controller::ErrorText() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_errText;
+}
 
-// 设置 RPC 调用失败，并记录失败原因
 void Controller::SetFailed(const std::string& reason) {
-  m_failed = true;
-  m_errText = reason;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_errText = reason;
+  }
+  m_failed.store(true, std::memory_order_release);
 }
 
-// 以下功能暂未实现
-void Controller::StartCancel() {}
-bool Controller::IsCanceled() const { return false; }
-void Controller::NotifyOnCancel(google::protobuf::Closure* callback) {}
+void Controller::StartCancel() {
+  m_canceled.store(true, std::memory_order_release);
+  google::protobuf::Closure* callback = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_cancel_callback_called && m_cancel_callback != nullptr) {
+      callback = m_cancel_callback;
+      m_cancel_callback_called = true;
+    }
+  }
+  if (callback != nullptr) {
+    callback->Run();
+  }
+}
+
+bool Controller::IsCanceled() const {
+  return m_canceled.load(std::memory_order_acquire);
+}
+
+void Controller::NotifyOnCancel(google::protobuf::Closure* callback) {
+  if (callback == nullptr) return;
+  bool run_now = false;
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_canceled.load(std::memory_order_acquire) ||
+        m_cancel_callback_called) {
+      run_now = true;
+    } else {
+      m_cancel_callback = callback;
+    }
+  }
+  if (run_now) {
+    callback->Run();
+  }
+}

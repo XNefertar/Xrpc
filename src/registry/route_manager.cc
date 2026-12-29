@@ -21,12 +21,17 @@ void RouteManager::UpdateRouteTable(const std::string& path,
     LOG(ERROR) << "ZookeeperClient is null";
     return;
   }
-  std::vector<std::string> newNodes = client->GetChildren(path.c_str(), watch);
+  std::vector<std::string> newNodes;
+  if (!client->GetChildren(path.c_str(), newNodes, watch)) {
+    LOG(ERROR) << "Failed to fetch route for " << path
+               << "; keeping previous snapshot";
+    return;
+  }
   std::lock_guard<std::mutex> lock(_writeMutex);
   auto oldTable = std::atomic_load(&_curRouteTable);
   auto newTable = std::make_shared<RouteTable>(*oldTable);
 
-  (*newTable)[path] = newNodes;
+  (*newTable)[path] = std::move(newNodes);
   std::atomic_store(&_curRouteTable,
                     std::shared_ptr<const RouteTable>(newTable));
 }

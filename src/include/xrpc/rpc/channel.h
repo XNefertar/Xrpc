@@ -4,29 +4,26 @@
 #include <unistd.h>
 #include <google/protobuf/service.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "xrpc/codec/codec.h"
 
-// 前向声明
 class ZookeeperClient;
+class LoadBalancer;
 
-// 客户端 RPC 通道，继承自 google::protobuf::RpcChannel
-// 负责序列化请求、发送到服务端、接收并反序列化响应
-// 通过 _useXrpcProtocol 切换 Legacy / XRpc 协议
+// 客户端 RPC 通道，继承 google::protobuf::RpcChannel。
+// 当前同步实现通过互斥锁保证同一 Channel 的并发调用串行安全；
+// 所有网络阶段共享入口创建的 absolute deadline。
 class RpcChannel : public google::protobuf::RpcChannel {
  public:
-  // connectNow: 是否在构造时立即建立连接
-  // useXrpc:   true=XRpc新协议, false=Legacy老协议
   explicit RpcChannel(bool connectNow, bool useXrpc = false);
-  // 直连模式: 跳过 ZooKeeper 服务发现，直接连接指定地址
   RpcChannel(const std::string& ip, uint16_t port, bool useXrpc = false);
-  virtual ~RpcChannel() {
-    if (m_clientfd >= 0) {
-      close(m_clientfd);
-    }
-  }
+  ~RpcChannel() override;
 
   void CallMethod(const ::google::protobuf::MethodDescriptor* method,
                   ::google::protobuf::RpcController* controller,
@@ -35,23 +32,38 @@ class RpcChannel : public google::protobuf::RpcChannel {
                   ::google::protobuf::Closure* done) override;
 
  private:
-  int m_clientfd;  // 客户端套接字文件描述符
+  using Clock = std::chrono::steady_clock;
+  using TimePoint = Clock::time_point;
+
+  int m_clientfd;
   std::string service_name;
   std::string m_ip;
-  uint16_t m_port;
+  uint16_t m_port = 0;
   std::string method_name;
-  int m_idx;  // 用于划分服务器 ip 和 port 的下标
+  int m_idx;
 
   bool _useXrpcProtocol;
+  bool _directMode = false;
   std::unique_ptr<ClientCodec> _clientCodec;
 
-  bool newConnect(const char* ip, uint16_t port);
-  std::string QueryServiceHost(ZookeeperClient* zkclient,
-                               std::string service_name,
-                               std::string method_name, int& idx);
+  std::mutex _callMutex;
+  std::shared_ptr<ZookeeperClient> _zkClient;
+  std::unique_ptr<LoadBalancer> _loadBalancer;
+  std::atomic<uint64_t> _nextRequestId{1};
 
-  // 确保读取指定长度的数据，解决 TCP 拆包问题
-  ssize_t recv_exact(int fd, char* buf, size_t size);
+  bool ensureConnected(const std::string& service, const std::string& method,
+                       TimePoint deadline, std::string& error);
+  bool newConnect(const char* ip, uint16_t port, TimePoint deadline,
+                  std::string& error);
+  void closeConnection(bool reset_discovery);
+  std::string QueryServiceHost(ZookeeperClient* zkclient,
+                               const std::string& service,
+                               const std::string& method, int& idx);
+
+  bool SendAll(int fd, const char* data, size_t len, TimePoint deadline,
+               std::string& error);
+  bool RecvExact(int fd, char* buf, size_t size, TimePoint deadline,
+                 std::string& error);
 };
 
 #endif  // XRPC_RPC_CHANNEL_H_

@@ -104,6 +104,9 @@ zookeeperport=2181
 
 # 负载均衡策略 (roundrobin / random)
 loadbalancer=roundrobin
+
+# 客户端调用超时（毫秒，可选，默认 1000）
+rpc_timeout_ms=1000
 ```
 
 命令行参数：

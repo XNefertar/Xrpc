@@ -8,7 +8,7 @@
 #include <thread>
 #include <vector>
 
-#include "../user.pb.h"
+#include "user.pb.h"
 #include "xrpc/common/application.h"
 #include "xrpc/common/logger.h"
 #include "xrpc/monitor/runtime_stats.h"

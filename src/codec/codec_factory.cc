@@ -1,32 +1,44 @@
 #include "xrpc/codec/codec_factory.h"
 
+#include <arpa/inet.h>
 #include <cstring>
 
 #include "xrpc/codec/legacy_codec.h"
 #include "xrpc/codec/noncontiguous_buffer.h"
 #include "xrpc/codec/xrpc_codec.h"
 
-// 前向声明（实现在 xrpc_codec.cc 中）
 std::unique_ptr<ServerCodec> CreateXRpcServerCodec();
 std::unique_ptr<ClientCodec> CreateXRpcClientCodec();
 
-// ============================================================================
-// CodecFactory 实现
-// ============================================================================
+ProtocolDetection CodecFactory::DetectProtocol(const NoncontiguousBuffer& in) {
+  if (in.ReadableBytes() < 2) {
+    return ProtocolDetection::kNeedMore;
+  }
+  uint16_t magic_be = 0;
+  if (in.Peek(&magic_be, 2) != 2) {
+    return ProtocolDetection::kNeedMore;
+  }
+  uint16_t magic = ntohs(magic_be);
+  if (magic == xrpc::kMagicNumber) {
+    return ProtocolDetection::kXRpc;
+  }
+  // Legacy 协议没有魔数，前 4 字节是总长度；只要不是 XRpc 魔数即按 Legacy 处理。
+  // 具体长度合法性由 LegacyServerCodec::CheckAndPick 校验。
+  return ProtocolDetection::kLegacy;
+}
 
 std::unique_ptr<ServerCodec> CodecFactory::CreateServerCodec(
     const NoncontiguousBuffer& in) {
-  // 读取前 2 字节 Magic 做协议识别
-  if (in.ReadableBytes() >= 2) {
-    uint16_t magic_be = 0;
-    in.Peek(&magic_be, 2);
-    uint16_t magic = ntohs(magic_be);
-    if (magic == xrpc::kMagicNumber) {
+  switch (DetectProtocol(in)) {
+    case ProtocolDetection::kXRpc:
       return CreateXRpcServerCodec();
-    }
+    case ProtocolDetection::kLegacy:
+      return std::make_unique<LegacyServerCodec>();
+    case ProtocolDetection::kNeedMore:
+    case ProtocolDetection::kInvalid:
+      return nullptr;
   }
-  // 不满足新协议魔数 → 回退 Legacy
-  return std::make_unique<LegacyServerCodec>();
+  return nullptr;
 }
 
 std::unique_ptr<ServerCodec> CodecFactory::CreateServerCodec(bool useXrpc) {

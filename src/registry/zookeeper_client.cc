@@ -1,128 +1,265 @@
+#include "xrpc/registry/zookeeper_client.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <mutex>
 #include <vector>
-#include <condition_variable>
 
-#include "xrpc/registry/zookeeper_client.h"
 #include "xrpc/common/application.h"
 #include "xrpc/common/logger.h"
 #include "xrpc/registry/route_manager.h"
 
-// 全局的 watcher 观察器，用于接收 ZooKeeper 服务器的通知
-void global_watcher(zhandle_t* zh, int type, int status, const char* path,
+struct ZookeeperClientState {
+  std::mutex mutex;
+  std::condition_variable cv;
+  zhandle_t* handle = nullptr;
+  bool connected = false;
+  bool closing = false;
+  int inflight = 0;
+  ZookeeperClient* owner = nullptr;
+};
+
+namespace {
+
+void global_watcher(zhandle_t* /*zh*/, int type, int status, const char* path,
                     void* watcherCtx) {
+  auto* state = static_cast<ZookeeperClientState*>(watcherCtx);
+  if (state == nullptr) return;
+
+  ZookeeperClient* owner = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->closing || state->owner == nullptr) {
+      return;
+    }
+    owner = state->owner;
+    ++state->inflight;
+  }
+
+  struct InflightGuard {
+    ZookeeperClientState* state;
+    ~InflightGuard() {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      --state->inflight;
+      if (state->inflight == 0) state->cv.notify_all();
+    }
+  } guard{state};
+
   if (type == ZOO_SESSION_EVENT) {
-    if (status == ZOO_CONNECTED_STATE) {
-      ZookeeperClient* client = static_cast<ZookeeperClient*>(watcherCtx);
-      if (client) {
-        std::lock_guard<std::mutex> lock(client->cv_mutex);
-        client->is_connected = true;
-        client->cv.notify_all();
-      }
-    } else if (status == ZOO_EXPIRED_SESSION_STATE) {
-      LOG(FATAL) << "ZK session expired! Need to re-init...";
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      state->connected = (status == ZOO_CONNECTED_STATE);
+      state->cv.notify_all();
     }
-  } else if (type == ZOO_CHILD_EVENT) {
-    if (path != nullptr) {
-      LOG(INFO) << "ZOO_CHILD_EVENT triggered for path: " << path;
-      ZookeeperClient* client = static_cast<ZookeeperClient*>(watcherCtx);
-      RouteManager::GetInstance()->UpdateRouteTable(std::string(path), client,
-                                                     true);
+    {
+      std::lock_guard<std::mutex> lock(owner->cv_mutex);
+      owner->is_connected = (status == ZOO_CONNECTED_STATE);
     }
+    owner->cv.notify_all();
+    if (status == ZOO_EXPIRED_SESSION_STATE) {
+      LOG(ERROR) << "ZK session expired; route refresh requires recovery";
+    }
+    return;
+  }
+
+  if (type == ZOO_CHILD_EVENT && path != nullptr) {
+    LOG(INFO) << "ZOO_CHILD_EVENT triggered for path: " << path;
+    RouteManager::GetInstance()->UpdateRouteTable(std::string(path), owner,
+                                                   true);
   }
 }
 
-// 构造函数，初始化 ZK 客户端句柄为空
-ZookeeperClient::ZookeeperClient() : m_zhandle(nullptr) {}
+}  // namespace
 
-// 析构函数，关闭 ZK 连接
+ZookeeperClient::ZookeeperClient() = default;
+
 ZookeeperClient::~ZookeeperClient() {
-  if (m_zhandle != nullptr) {
-    zookeeper_close(m_zhandle);
-  }
+  Stop();
 }
 
-// 启动 ZK 客户端，连接 ZK 服务器
-void ZookeeperClient::Start() {
-  // 设置 ZK 库的日志级别
-  zoo_set_debug_level(ZOO_LOG_LEVEL_WARN);
+bool ZookeeperClient::Start(int timeout_ms) {
+  if (state_ != nullptr) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->connected && !state_->closing) return true;
+  }
+  Stop();
 
-  // 从配置文件中读取 ZK 服务器的 IP 和端口
   std::string host =
       Application::GetInstance().GetConfig().Load("zookeeperip");
   std::string port =
       Application::GetInstance().GetConfig().Load("zookeeperport");
+  if (host.empty() || port.empty()) {
+    LOG(ERROR) << "zookeeperip/zookeeperport is not configured";
+    return false;
+  }
   std::string connstr = host + ":" + port;
 
-  /*
-  zookeeper_mt：多线程版本
-  ZK 的 API 客户端程序提供了三个线程：
-  1. API 调用线程
-  2. 网络 I/O 线程（使用 pthread_create 和 poll）
-  3. watcher 回调线程（使用 pthread_create）
-  */
+  auto state = std::make_shared<ZookeeperClientState>();
+  state->owner = this;
+  state_ = state;
 
-  m_zhandle =
-      zookeeper_init(connstr.c_str(), global_watcher, 6000, nullptr, this, 0);
-  if (nullptr == m_zhandle) {
+  zoo_set_debug_level(ZOO_LOG_LEVEL_WARN);
+  zhandle_t* zh =
+      zookeeper_init(connstr.c_str(), global_watcher, 6000, nullptr,
+                     state.get(), 0);
+  if (zh == nullptr) {
     LOG(ERROR) << "zookeeper_init error";
-    exit(EXIT_FAILURE);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->owner = nullptr;
+    state_.reset();
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->handle = zh;
   }
 
-  // 等待连接成功
-  std::unique_lock<std::mutex> lock(cv_mutex);
-  cv.wait(lock, [this] { return is_connected; });
-  LOG(INFO) << "zookeeper_init success";
+  std::unique_lock<std::mutex> lock(state->mutex);
+  bool ready = state->cv.wait_for(
+      lock, std::chrono::milliseconds(timeout_ms),
+      [&] { return state->connected || state->closing; });
+  bool connected = ready && state->connected;
+  if (!connected) {
+    LOG(ERROR) << "connect to ZooKeeper timed out after " << timeout_ms
+               << "ms";
+  }
+  lock.unlock();
+  if (!connected) {
+    Stop();
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(cv_mutex);
+    is_connected = true;
+  }
+  cv.notify_all();
+  return true;
 }
 
-// 创建 ZK 节点
-void ZookeeperClient::Create(const char* path, const char* data, int datalen,
-                              int state) {
-  char path_buffer[128];
-  int bufferlen = sizeof(path_buffer);
+void ZookeeperClient::Stop() {
+  auto state = state_;
+  if (!state) return;
+  zhandle_t* zh = nullptr;
+  {
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->closing = true;
+    state->connected = false;
+    state->cv.wait(lock, [&] { return state->inflight == 0; });
+    state->owner = nullptr;
+    zh = state->handle;
+    state->handle = nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lock(cv_mutex);
+    is_connected = false;
+  }
+  cv.notify_all();
+  if (zh != nullptr) {
+    zookeeper_close(zh);
+  }
+  if (state_ == state) state_.reset();
+}
 
-  // 检查节点是否已经存在
-  int flag = zoo_exists(m_zhandle, path, 0, nullptr);
-  if (flag == ZNONODE) {
-    flag = zoo_create(m_zhandle, path, data, datalen, &ZOO_OPEN_ACL_UNSAFE,
-                      state, path_buffer, bufferlen);
-    if (flag == ZOK) {
-      LOG(INFO) << "znode create success... path:" << path;
-    } else {
-      LOG(ERROR) << "znode create failed... path:" << path;
-      exit(EXIT_FAILURE);
+bool ZookeeperClient::IsConnected() const {
+  auto state = state_;
+  if (!state) return false;
+  std::lock_guard<std::mutex> lock(state->mutex);
+  return state->connected && !state->closing;
+}
+
+bool ZookeeperClient::Create(const char* path, const char* data, int datalen,
+                             int state) {
+  if (path == nullptr) return false;
+  auto s = state_;
+  if (!s) return false;
+  zhandle_t* zh = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->closing || s->handle == nullptr) return false;
+    zh = s->handle;
+  }
+  int flag = zoo_exists(zh, path, 0, nullptr);
+  if (flag == ZOK) return true;
+  if (flag != ZNONODE) {
+    LOG(ERROR) << "zoo_exists failed for path [" << path << "], code=" << flag;
+    return false;
+  }
+  char path_buffer[512] = {0};
+  int bufferlen = static_cast<int>(sizeof(path_buffer));
+  flag = zoo_create(zh, path, data, datalen, &ZOO_OPEN_ACL_UNSAFE, state,
+                    path_buffer, bufferlen);
+  if (flag == ZOK || flag == ZNODEEXISTS) {
+    LOG(INFO) << "znode create success... path:" << path;
+    return true;
+  }
+  LOG(ERROR) << "znode create failed... path:" << path << ", code=" << flag;
+  return false;
+}
+
+bool ZookeeperClient::GetData(const char* path, std::string& out) {
+  out.clear();
+  if (path == nullptr) return false;
+  auto s = state_;
+  if (!s) return false;
+  zhandle_t* zh = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->closing || s->handle == nullptr) return false;
+    zh = s->handle;
+  }
+  char buf[65536];
+  int bufferlen = static_cast<int>(sizeof(buf));
+  int flag = zoo_get(zh, path, 0, buf, &bufferlen, nullptr);
+  if (flag != ZOK) {
+    LOG(ERROR) << "zoo_get error for path [" << path << "], code=" << flag;
+    return false;
+  }
+  if (bufferlen < 0) return false;
+  size_t len = std::min(static_cast<size_t>(bufferlen), sizeof(buf));
+  out.assign(buf, len);
+  return true;
+}
+
+std::string ZookeeperClient::GetData(const char* path) {
+  std::string out;
+  GetData(path, out);
+  return out;
+}
+
+bool ZookeeperClient::GetChildren(const char* path,
+                                  std::vector<std::string>& out, bool watch) {
+  out.clear();
+  if (path == nullptr) return false;
+  auto s = state_;
+  if (!s) return false;
+  zhandle_t* zh = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->closing || s->handle == nullptr) return false;
+    zh = s->handle;
+  }
+  String_vector children;
+  std::memset(&children, 0, sizeof(children));
+  int flag = zoo_get_children(zh, path, watch, &children);
+  if (flag != ZOK) {
+    LOG(ERROR) << "zoo_get_children for path [" << path
+               << "] error! code=" << flag;
+    return false;
+  }
+  if (children.count > 0) {
+    out.reserve(static_cast<size_t>(children.count));
+    for (int i = 0; i < children.count; ++i) {
+      out.emplace_back(children.data[i]);
     }
   }
-}
-
-// 获取 ZK 节点的数据
-std::string ZookeeperClient::GetData(const char* path) {
-  char buf[64];
-  int bufferlen = sizeof(buf);
-
-  int flag = zoo_get(m_zhandle, path, 0, buf, &bufferlen, nullptr);
-  if (flag != ZOK) {
-    LOG(ERROR) << "zoo_get error";
-    return "";
-  } else {
-    return buf;
-  }
+  deallocate_String_vector(&children);
+  return true;
 }
 
 std::vector<std::string> ZookeeperClient::GetChildren(const char* path,
                                                        bool watch) {
-  String_vector children;
-  int flag = zoo_get_children(m_zhandle, path, watch, &children);
-  if (flag != ZOK) {
-    LOG(ERROR) << "zoo_get_children for path [" << path << "] error!";
-    return {};
-  }
-  std::vector<std::string> routeNodes;
-  if (children.count > 0) {
-    routeNodes.reserve(children.count);
-    for (int i = 0; i < children.count; ++i) {
-      routeNodes.emplace_back(children.data[i]);
-    }
-  }
-  deallocate_String_vector(&children);
-  return routeNodes;
+  std::vector<std::string> nodes;
+  GetChildren(path, nodes, watch);
+  return nodes;
 }
