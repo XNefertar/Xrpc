@@ -11,6 +11,7 @@
 - **全链路可观测性**：9 阶段耗时统计 + 固定桶直方图，支持 P50/P95/P99 分位数计算、瓶颈诊断和长尾告警
 - **Protobuf 生态兼容**：RPC 调用接口兼容 Protobuf Service 体系，可直接使用 protoc 生成的 Stub 代码
 - **异步调用 Runtime**：支持 `Future/Promise`、`PendingRequest` 状态机、请求级 Deadline、取消与同一连接多请求并发（XRpc 按 request_id 匹配，Legacy 保持 FIFO 兼容）
+- **服务端并发模型**：IO 线程与业务执行解耦，支持有界 Worker 线程池、按方法并发限制、过载快速拒绝（`SERVER_OVERLOADED`）与服务端运行指标
 
 ## 依赖
 

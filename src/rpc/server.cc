@@ -3,16 +3,19 @@
 #include <boost/any.hpp>
 #include <google/protobuf/message.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <deque>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xrpc/codec/codec_factory.h"
@@ -24,10 +27,69 @@
 #include "xrpc/registry/zookeeper_client.h"
 #include "xrpc/rpc/controller.h"
 #include "xrpc/rpc/error_code.h"
+#include "xrpc/rpc/worker_pool.h"
 
 namespace {
 
 enum class ProtocolState { kUnknown, kLegacy, kXRpc, kClosed };
+
+struct MethodLimit {
+  explicit MethodLimit(size_t limit) : max_inflight(limit) {}
+  const size_t max_inflight;
+  std::atomic<size_t> inflight{0};
+};
+
+struct ServerMetricsState {
+  std::atomic<uint64_t> submitted{0};
+  std::atomic<uint64_t> completed{0};
+  std::atomic<uint64_t> inflight{0};
+  std::atomic<uint64_t> rejected_overloaded{0};
+  std::atomic<uint64_t> timed_out{0};
+  std::atomic<uint64_t> queue_wait_ns{0};
+  std::atomic<uint64_t> queue_wait_count{0};
+  std::atomic<uint64_t> execution_ns{0};
+  std::atomic<uint64_t> execution_count{0};
+};
+
+struct AdmissionToken {
+  std::shared_ptr<ServerMetricsState> stats;
+  std::shared_ptr<MethodLimit> method_limit;
+  std::atomic<bool> released{false};
+
+  void Release() {
+    bool expected = false;
+    if (!released.compare_exchange_strong(expected, true,
+                                           std::memory_order_acq_rel)) {
+      return;
+    }
+    if (method_limit) {
+      method_limit->inflight.fetch_sub(1, std::memory_order_relaxed);
+    }
+    if (stats) {
+      stats->inflight.fetch_sub(1, std::memory_order_relaxed);
+      stats->completed.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  void RecordTimeout() {
+    if (stats) stats->timed_out.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  ~AdmissionToken() { Release(); }
+};
+
+template <typename AtomicT, typename LimitT>
+bool TryIncrementWithLimit(AtomicT& value, LimitT limit) {
+  auto current = value.load(std::memory_order_acquire);
+  while (static_cast<LimitT>(current) < limit) {
+    if (value.compare_exchange_weak(current, current + 1,
+                                    std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 struct ConnectionContext {
   ProtocolState state = ProtocolState::kUnknown;
@@ -89,16 +151,20 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
  public:
   ServerCallContext(std::unique_ptr<google::protobuf::Message> request,
                     std::unique_ptr<google::protobuf::Message> response,
-                    const ProtocolMessage& request_meta,
+                    ProtocolMessage request_meta,
                     const muduo::net::TcpConnectionPtr& conn,
-                    std::shared_ptr<PendingRegistry> registry, bool oneway)
+                    std::shared_ptr<PendingRegistry> registry, bool oneway,
+                    std::shared_ptr<AdmissionToken> admission,
+                    std::chrono::steady_clock::time_point queued_at)
       : request_(std::move(request)),
         response_(std::move(response)),
-        request_meta_(request_meta),
+        request_meta_(std::move(request_meta)),
         conn_weak_(conn),
         conn_name_(conn ? conn->name() : std::string()),
         registry_(std::move(registry)),
-        oneway_(oneway) {
+        oneway_(oneway),
+        admission_(std::move(admission)),
+        queued_at_(queued_at) {
     if (request_meta_.timeout > 0) {
       auto deadline = std::chrono::steady_clock::now() +
                       std::chrono::milliseconds(request_meta_.timeout);
@@ -110,6 +176,22 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
   google::protobuf::Message* response() { return response_.get(); }
   Controller* controller() { return &controller_; }
   const std::string& conn_name() const { return conn_name_; }
+  std::chrono::steady_clock::time_point queued_at() const { return queued_at_; }
+
+  bool ParseRequest() {
+    bool ok = request_ &&
+              request_->ParseFromString(request_meta_.body);
+    request_meta_.body.clear();
+    return ok;
+  }
+
+  bool IsConnectionClosed() const {
+    return connection_closed_.load(std::memory_order_acquire);
+  }
+
+  bool IsCompleted() const {
+    return completed_.load(std::memory_order_acquire);
+  }
 
   void SetPending(uint64_t key) { key_ = key; }
 
@@ -120,7 +202,9 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
 
  private:
   void PostFinish();
-  void FinishOnLoop();
+  void PostCleanup();
+  void FinishOnLoop(bool allow_send);
+  void ReleaseAdmission();
 
   std::unique_ptr<google::protobuf::Message> request_;
   std::unique_ptr<google::protobuf::Message> response_;
@@ -133,10 +217,13 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
   std::atomic<bool> completed_{false};
   std::atomic<bool> business_finished_{false};
   std::atomic<bool> connection_closed_{false};
+  std::atomic<bool> response_sent_{false};
   std::atomic<int32_t> error_code_{0};
   std::mutex error_mutex_;
   std::string error_message_;
   Controller controller_;
+  std::shared_ptr<AdmissionToken> admission_;
+  std::chrono::steady_clock::time_point queued_at_;
 };
 
 void CompletionClosure::Run() {
@@ -209,10 +296,15 @@ void PendingRegistry::Shutdown() {
   }
 }
 
+void ServerCallContext::ReleaseAdmission() {
+  if (admission_) admission_->Release();
+}
+
 void ServerCallContext::Complete() {
   business_finished_.store(true, std::memory_order_release);
+  ReleaseAdmission();
   if (completed_.exchange(true, std::memory_order_acq_rel)) {
-    if (registry_) registry_->OnCompleted(key_);
+    PostCleanup();
     return;
   }
   PostFinish();
@@ -222,7 +314,8 @@ void ServerCallContext::CompleteWithError(RpcErrorCode code,
                                           const std::string& message) {
   business_finished_.store(true, std::memory_order_release);
   if (completed_.exchange(true, std::memory_order_acq_rel)) {
-    if (registry_) registry_->OnCompleted(key_);
+    ReleaseAdmission();
+    PostCleanup();
     return;
   }
   error_code_.store(static_cast<int32_t>(code), std::memory_order_release);
@@ -230,6 +323,7 @@ void ServerCallContext::CompleteWithError(RpcErrorCode code,
     std::lock_guard<std::mutex> lock(error_mutex_);
     error_message_ = message;
   }
+  ReleaseAdmission();
   PostFinish();
 }
 
@@ -239,6 +333,7 @@ void ServerCallContext::OnConnectionClosed() {
 
 void ServerCallContext::OnDeadlineExceeded() {
   if (completed_.exchange(true, std::memory_order_acq_rel)) return;
+  if (admission_) admission_->RecordTimeout();
   // Timeout may fire while asynchronous business code still owns request/
   // response pointers. Send the deadline response but keep the context alive
   // until business calls done (or server shutdown) to avoid use-after-free.
@@ -249,6 +344,7 @@ void ServerCallContext::OnDeadlineExceeded() {
     std::lock_guard<std::mutex> lock(error_mutex_);
     error_message_ = "server execution deadline exceeded";
   }
+  ReleaseAdmission();
   PostFinish();
 }
 
@@ -267,15 +363,41 @@ void ServerCallContext::PostFinish() {
     return;
   }
   auto self = shared_from_this();
-  conn->getLoop()->runInLoop([self]() { self->FinishOnLoop(); });
+  conn->getLoop()->runInLoop([self]() { self->FinishOnLoop(true); });
 }
 
-void ServerCallContext::FinishOnLoop() {
+void ServerCallContext::PostCleanup() {
+  if (connection_closed_.load(std::memory_order_acquire)) {
+    if (business_finished_.load(std::memory_order_acquire) && registry_) {
+      registry_->OnCompleted(key_);
+    }
+    return;
+  }
+  auto conn = conn_weak_.lock();
+  if (!conn || !conn->connected()) {
+    if (business_finished_.load(std::memory_order_acquire) && registry_) {
+      registry_->OnCompleted(key_);
+    }
+    return;
+  }
+  auto self = shared_from_this();
+  conn->getLoop()->runInLoop([self]() { self->FinishOnLoop(false); });
+}
+
+void ServerCallContext::FinishOnLoop(bool allow_send) {
   auto finish = [&]() {
     if (business_finished_.load(std::memory_order_acquire) && registry_) {
       registry_->OnCompleted(key_);
     }
   };
+  if (!allow_send) {
+    finish();
+    return;
+  }
+  if (response_sent_.exchange(true, std::memory_order_acq_rel)) {
+    finish();
+    return;
+  }
 
   auto conn = conn_weak_.lock();
   if (!conn || !conn->connected() ||
@@ -388,10 +510,82 @@ void SendFrameworkError(const muduo::net::TcpConnectionPtr& conn,
 }  // namespace
 
 struct RpcServer::Impl {
-  std::shared_ptr<PendingRegistry> registry = std::make_shared<PendingRegistry>();
+  explicit Impl(const RpcServerOptions& opts)
+      : options(opts),
+        stats(std::make_shared<ServerMetricsState>()),
+        registry(std::make_shared<PendingRegistry>()) {}
+
+  RpcServerOptions options;
+  mutable std::mutex options_mutex;
+  std::shared_ptr<ServerMetricsState> stats;
+  std::shared_ptr<PendingRegistry> registry;
+  std::shared_ptr<BoundedThreadPool> pool;
+  std::shared_ptr<muduo::net::TcpServer> tcp_server;
+  std::unique_ptr<ZookeeperClient> zkclient;
+  std::atomic<bool> started{false};
+
+  mutable std::mutex limits_mutex;
+  std::unordered_map<std::string, std::shared_ptr<MethodLimit>> method_limits;
+
+  void BuildMethodLimits() {
+    std::unordered_map<std::string, size_t> configured;
+    {
+      std::lock_guard<std::mutex> lock(options_mutex);
+      configured = options.method_max_concurrency;
+    }
+    std::unordered_map<std::string, std::shared_ptr<MethodLimit>> limits;
+    for (const auto& item : configured) {
+      if (item.second > 0) {
+        limits.emplace(item.first, std::make_shared<MethodLimit>(item.second));
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(limits_mutex);
+      method_limits.swap(limits);
+    }
+  }
+
+  std::shared_ptr<AdmissionToken> TryAdmit(const std::string& service_name,
+                                           const std::string& method_name) {
+    size_t global_limit = 0;
+    {
+      std::lock_guard<std::mutex> lock(options_mutex);
+      global_limit = options.max_inflight_requests;
+    }
+    if (global_limit > 0) {
+      if (!TryIncrementWithLimit(stats->inflight,
+                                 static_cast<uint64_t>(global_limit))) {
+        return nullptr;
+      }
+    } else {
+      stats->inflight.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::shared_ptr<MethodLimit> method_limit;
+    {
+      std::lock_guard<std::mutex> lock(limits_mutex);
+      auto it = method_limits.find(service_name + "/" + method_name);
+      if (it != method_limits.end()) method_limit = it->second;
+    }
+    if (method_limit &&
+        !TryIncrementWithLimit(method_limit->inflight,
+                               method_limit->max_inflight)) {
+      stats->inflight.fetch_sub(1, std::memory_order_relaxed);
+      return nullptr;
+    }
+
+    stats->submitted.fetch_add(1, std::memory_order_relaxed);
+    auto token = std::make_shared<AdmissionToken>();
+    token->stats = stats;
+    token->method_limit = method_limit;
+    return token;
+  }
 };
 
-RpcServer::RpcServer() : impl_(std::make_unique<Impl>()) {}
+RpcServer::RpcServer() : RpcServer(RpcServerOptions()) {}
+
+RpcServer::RpcServer(const RpcServerOptions& options)
+    : impl_(std::make_unique<Impl>(options)) {}
 
 void RpcServer::NotifyService(google::protobuf::Service* service) {
   if (service == nullptr) return;
@@ -411,59 +605,179 @@ void RpcServer::NotifyService(google::protobuf::Service* service) {
   service_map.emplace(service_name, service_info);
 }
 
-void RpcServer::Run() {
-  std::string ip =
-      Application::GetInstance().GetConfig().Load("rpcserverip");
-  int port = atoi(
-      Application::GetInstance().GetConfig().Load("rpcserverport").c_str());
+void RpcServer::SetWorkerOptions(size_t worker_threads,
+                                 size_t max_queue_size) {
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lock(impl_->options_mutex);
+  impl_->options.worker_threads = worker_threads;
+  impl_->options.max_queue_size = max_queue_size;
+}
+
+void RpcServer::SetMaxInflightRequests(size_t max_inflight_requests) {
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lock(impl_->options_mutex);
+  impl_->options.max_inflight_requests = max_inflight_requests;
+}
+
+void RpcServer::SetMethodMaxConcurrency(const std::string& service_name,
+                                        const std::string& method_name,
+                                        size_t max_inflight) {
+  if (!impl_) return;
+  std::string key = service_name + "/" + method_name;
+  {
+    std::lock_guard<std::mutex> lock(impl_->options_mutex);
+    if (max_inflight == 0) {
+      impl_->options.method_max_concurrency.erase(key);
+    } else {
+      impl_->options.method_max_concurrency[key] = max_inflight;
+    }
+  }
+  if (impl_->started.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(impl_->limits_mutex);
+    if (max_inflight == 0) {
+      impl_->method_limits.erase(key);
+    } else {
+      impl_->method_limits[key] = std::make_shared<MethodLimit>(max_inflight);
+    }
+  }
+}
+
+RpcServerMetrics RpcServer::GetMetrics() const {
+  RpcServerMetrics metrics;
+  if (!impl_) return metrics;
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->options_mutex);
+    metrics.worker_threads = impl_->options.worker_threads;
+    metrics.max_queue_size = impl_->options.max_queue_size;
+  }
+  if (impl_->pool) {
+    auto stats = impl_->pool->GetStats();
+    metrics.worker_threads = stats.worker_threads;
+    metrics.max_queue_size = stats.queue_capacity;
+    metrics.queue_length = stats.queue_length;
+    metrics.active_workers = stats.active_workers;
+  }
+  if (impl_->stats) {
+    metrics.submitted_requests =
+        impl_->stats->submitted.load(std::memory_order_relaxed);
+    metrics.completed_requests =
+        impl_->stats->completed.load(std::memory_order_relaxed);
+    metrics.inflight_requests =
+        impl_->stats->inflight.load(std::memory_order_relaxed);
+    metrics.rejected_overloaded =
+        impl_->stats->rejected_overloaded.load(std::memory_order_relaxed);
+    metrics.timed_out_requests =
+        impl_->stats->timed_out.load(std::memory_order_relaxed);
+    uint64_t queue_count =
+        impl_->stats->queue_wait_count.load(std::memory_order_relaxed);
+    if (queue_count > 0) {
+      metrics.avg_queue_wait_ms =
+          static_cast<double>(
+              impl_->stats->queue_wait_ns.load(std::memory_order_relaxed)) /
+          static_cast<double>(queue_count) / 1.0e6;
+    }
+    uint64_t exec_count =
+        impl_->stats->execution_count.load(std::memory_order_relaxed);
+    if (exec_count > 0) {
+      metrics.avg_execution_ms =
+          static_cast<double>(
+              impl_->stats->execution_ns.load(std::memory_order_relaxed)) /
+          static_cast<double>(exec_count) / 1.0e6;
+    }
+  }
+  return metrics;
+}
+
+bool RpcServer::Start(const std::string& ip, int port,
+                      bool register_zookeeper) {
+  if (!impl_) return false;
+  bool expected = false;
+  if (!impl_->started.compare_exchange_strong(expected, true,
+                                               std::memory_order_acq_rel)) {
+    return false;
+  }
+
+  size_t worker_threads = 8;
+  size_t max_queue_size = 1024;
+  {
+    std::lock_guard<std::mutex> lock(impl_->options_mutex);
+    worker_threads = impl_->options.worker_threads;
+    max_queue_size = impl_->options.max_queue_size;
+  }
+  impl_->pool =
+      std::make_shared<BoundedThreadPool>(worker_threads, max_queue_size);
+  impl_->BuildMethodLimits();
 
   muduo::net::InetAddress address(ip, port);
   auto server = std::make_shared<muduo::net::TcpServer>(
       &event_loop, address, "RpcServer");
-
   server->setConnectionCallback(
       std::bind(&RpcServer::OnConnection, this, std::placeholders::_1));
   server->setMessageCallback(
       std::bind(&RpcServer::OnMessage, this, std::placeholders::_1,
                 std::placeholders::_2, std::placeholders::_3));
   server->setThreadNum(4);
+  impl_->tcp_server = server;
 
   // 先监听端口，再注册到 ZK，避免注册瞬间流量指向尚未监听的进程。
   server->start();
+  if (register_zookeeper) {
+    RegisterToZooKeeper(ip, port);
+  }
+  return true;
+}
 
-  ZookeeperClient zkclient;
-  if (zkclient.Start()) {
-    for (auto& sp : service_map) {
-      std::string service_path = "/" + sp.first;
-      if (!zkclient.Create(service_path.c_str(), nullptr, 0)) {
-        LOG(ERROR) << "register service failed: " << service_path;
+void RpcServer::RegisterToZooKeeper(const std::string& ip, int port) {
+  auto zkclient = std::make_unique<ZookeeperClient>();
+  if (!zkclient->Start()) {
+    LOG(ERROR) << "ZooKeeper unavailable, RpcServer continues without registration";
+    return;
+  }
+  for (auto& sp : service_map) {
+    std::string service_path = "/" + sp.first;
+    if (!zkclient->Create(service_path.c_str(), nullptr, 0)) {
+      LOG(ERROR) << "register service failed: " << service_path;
+      continue;
+    }
+    for (auto& mp : sp.second.method_map) {
+      std::string method_path = service_path + "/" + mp.first;
+      char method_path_data[128] = {0};
+      snprintf(method_path_data, sizeof(method_path_data), "%s:%d", ip.c_str(),
+               port);
+      if (!zkclient->Create(method_path.c_str(), nullptr, 0)) {
+        LOG(ERROR) << "register method failed: " << method_path;
         continue;
       }
-      for (auto& mp : sp.second.method_map) {
-        std::string method_path = service_path + "/" + mp.first;
-        char method_path_data[128] = {0};
-        snprintf(method_path_data, sizeof(method_path_data), "%s:%d",
-                 ip.c_str(), port);
-        if (!zkclient.Create(method_path.c_str(), nullptr, 0)) {
-          LOG(ERROR) << "register method failed: " << method_path;
-          continue;
-        }
-        std::string route_path = method_path + "/" + method_path_data;
-        if (!zkclient.Create(route_path.c_str(), method_path_data,
-                             static_cast<int>(strlen(method_path_data)),
-                             ZOO_EPHEMERAL)) {
-          LOG(ERROR) << "register route failed: " << route_path;
-        }
+      std::string route_path = method_path + "/" + method_path_data;
+      if (!zkclient->Create(route_path.c_str(), method_path_data,
+                            static_cast<int>(strlen(method_path_data)),
+                            ZOO_EPHEMERAL)) {
+        LOG(ERROR) << "register route failed: " << route_path;
       }
     }
-  } else {
-    LOG(ERROR) << "ZooKeeper unavailable, RpcServer continues without registration";
   }
+  if (impl_) impl_->zkclient = std::move(zkclient);
+}
 
+void RpcServer::Run() {
+  std::string ip =
+      Application::GetInstance().GetConfig().Load("rpcserverip");
+  int port = atoi(
+      Application::GetInstance().GetConfig().Load("rpcserverport").c_str());
+
+  if (!Start(ip, port, true)) {
+    LOG(ERROR) << "RpcServer already started";
+    return;
+  }
   std::cout << "RpcServer start service at ip:" << ip << " port:" << port
             << std::endl;
-  event_loop.loop();
+  Wait();
 }
+
+void RpcServer::Wait() { event_loop.loop(); }
+
+void RpcServer::Stop() { event_loop.quit(); }
 
 void RpcServer::OnConnection(const muduo::net::TcpConnectionPtr& conn) {
   if (conn->connected()) {
@@ -580,42 +894,101 @@ void RpcServer::OnMessage(const muduo::net::TcpConnectionPtr& conn,
 
     std::unique_ptr<google::protobuf::Message> request(
         service->GetRequestPrototype(method).New());
-    if (!request || !request->ParseFromString(msg.body)) {
-      SendFrameworkError(conn, conn_ctx, msg, RpcErrorCode::kDeserializeFailed,
-                         "request deserialize failed");
-      continue;
-    }
-
     std::unique_ptr<google::protobuf::Message> response(
         service->GetResponsePrototype(method).New());
-    if (!response) {
+    if (!request || !response) {
       SendFrameworkError(conn, conn_ctx, msg, RpcErrorCode::kInternalError,
-                         "response prototype is null");
+                         "request/response prototype is null");
       continue;
     }
 
+    if (!impl_ || !impl_->pool || !impl_->registry) {
+      SendFrameworkError(conn, conn_ctx, msg, RpcErrorCode::kInternalError,
+                         "server dispatcher is not running");
+      continue;
+    }
+
+    auto admission = impl_->TryAdmit(service_name, method_name);
+    if (!admission) {
+      impl_->stats->rejected_overloaded.fetch_add(1,
+                                                  std::memory_order_relaxed);
+      SendFrameworkError(conn, conn_ctx, msg, RpcErrorCode::kServerOverloaded,
+                         "server overloaded: admission limit reached");
+      continue;
+    }
+
+    const int32_t timeout_ms = msg.timeout;
+    const bool oneway = msg.IsOneway();
+    const auto queued_at = std::chrono::steady_clock::now();
     auto call_ctx = std::make_shared<ServerCallContext>(
-        std::move(request), std::move(response), msg, conn, impl_->registry,
-        msg.IsOneway());
+        std::move(request), std::move(response), std::move(msg), conn,
+        impl_->registry, oneway, std::move(admission), queued_at);
     auto closure = std::make_shared<CompletionClosure>(call_ctx);
     uint64_t key = impl_->registry->Add(call_ctx, closure);
     call_ctx->SetPending(key);
 
-    if (msg.timeout > 0) {
+    if (timeout_ms > 0) {
       std::weak_ptr<ServerCallContext> weak_ctx = call_ctx;
-      conn->getLoop()->runAfter(msg.timeout / 1000.0, [weak_ctx]() {
+      conn->getLoop()->runAfter(timeout_ms / 1000.0, [weak_ctx]() {
         if (auto ctx = weak_ctx.lock()) ctx->OnDeadlineExceeded();
       });
     }
 
-    try {
-      service->CallMethod(method, call_ctx->controller(), call_ctx->request(),
-                          call_ctx->response(), closure.get());
-    } catch (const std::exception& e) {
-      call_ctx->CompleteWithError(RpcErrorCode::kInternalError, e.what());
-    } catch (...) {
-      call_ctx->CompleteWithError(RpcErrorCode::kInternalError,
-                                  "unknown business exception");
+    auto stats = impl_->stats;
+    auto pool = impl_->pool;
+    auto task = [call_ctx, closure, service, method, stats, queued_at]() {
+      const auto start = std::chrono::steady_clock::now();
+      if (stats) {
+        auto wait_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                start - queued_at)
+                .count();
+        if (wait_ns > 0) {
+          stats->queue_wait_ns.fetch_add(static_cast<uint64_t>(wait_ns),
+                                         std::memory_order_relaxed);
+        }
+        stats->queue_wait_count.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      try {
+        if (call_ctx->IsConnectionClosed()) {
+          call_ctx->CompleteWithError(RpcErrorCode::kConnectionClosed,
+                                      "connection closed before dispatch");
+        } else if (call_ctx->IsCompleted()) {
+          // Deadline already fired before a worker picked up the task.
+          call_ctx->Complete();
+        } else if (!call_ctx->ParseRequest()) {
+          call_ctx->CompleteWithError(RpcErrorCode::kDeserializeFailed,
+                                      "request deserialize failed");
+        } else {
+          service->CallMethod(method, call_ctx->controller(),
+                              call_ctx->request(), call_ctx->response(),
+                              closure.get());
+        }
+      } catch (const std::exception& e) {
+        call_ctx->CompleteWithError(RpcErrorCode::kInternalError, e.what());
+      } catch (...) {
+        call_ctx->CompleteWithError(RpcErrorCode::kInternalError,
+                                    "unknown business exception");
+      }
+
+      const auto end = std::chrono::steady_clock::now();
+      if (stats) {
+        auto exec_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(end - start)
+                .count();
+        if (exec_ns > 0) {
+          stats->execution_ns.fetch_add(static_cast<uint64_t>(exec_ns),
+                                        std::memory_order_relaxed);
+        }
+        stats->execution_count.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+
+    if (!pool->TrySubmit(std::move(task))) {
+      stats->rejected_overloaded.fetch_add(1, std::memory_order_relaxed);
+      call_ctx->CompleteWithError(RpcErrorCode::kServerOverloaded,
+                                  "server worker queue is full");
     }
   }
 }
@@ -623,7 +996,10 @@ void RpcServer::OnMessage(const muduo::net::TcpConnectionPtr& conn,
 RpcServer::~RpcServer() {
   std::cout << "~RpcServer()" << std::endl;
   event_loop.quit();
-  if (impl_ && impl_->registry) {
-    impl_->registry->Shutdown();
+  if (impl_) {
+    if (impl_->zkclient) impl_->zkclient.reset();
+    if (impl_->pool) impl_->pool->Stop();
+    if (impl_->registry) impl_->registry->Shutdown();
+    impl_->tcp_server.reset();
   }
 }

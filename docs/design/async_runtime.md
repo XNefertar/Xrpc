@@ -157,7 +157,7 @@ Phase 3 的正确性验证不等于性能结论。当前不宣称吞吐或延迟
 
 ## 8. 下一步
 
-- Phase 4：服务端有界 Worker 线程池、超时/过载保护、Completion 回到连接 EventLoop；
+- Phase 4 已实现服务端有界 Worker 线程池、超时/过载保护与 Completion 回到连接 EventLoop，详见 [server_concurrency.md](./server_concurrency.md)；
+- Phase 5 服务治理：长生命周期 RegistryClient 会话恢复、LB 健康过滤、幂等重试与熔断；
 - 客户端连接池、共享 EventLoop 与 ZK 异步发现；
-- 基于服务端 Deadline/取消的完整服务端执行隔离；
 - 统一指标：PendingRequest 数量、超时/取消/重连/迟到响应计数。

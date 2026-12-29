@@ -997,7 +997,7 @@ P0 阶段不要求完成 Future/Promise/多路复用，但要求同步路径可�
 
 ## 9. P0 实施记录（2026-12-29）
 
-> 状态说明：本节记录第一阶段审查后已落地的 P0 修复；异步 Runtime 的 Phase 3 实施记录见第 10 节；业务线程池、完整服务治理仍为规划中。
+> 状态说明：本节记录第一阶段审查后已落地的 P0 修复；异步 Runtime 的 Phase 3 实施记录见第 10 节；服务端并发模型的 Phase 4 实施记录见第 11 节；完整服务治理仍为规划中。
 
 ### 9.1 已完成并验证
 
@@ -1075,3 +1075,36 @@ ctest --test-dir build --output-on-failure
 - Legacy 协议无 request_id，乱序响应无法精确关联。
 - 服务端业务仍在 IO 线程执行；Worker 线程池与背压属于 Phase 4。
 - 未执行性能 Benchmark，不宣称性能提升。
+
+---
+
+## 11. Phase 4 服务端并发模型实施记录（2026-12-30）
+
+### 11.1 已完成并验证
+
+| 能力 | 状态 | 实现摘要 | 主要位置 |
+|---|---|---|---|
+| 有界 Worker 线程池 | **已实现 / 已验证** | 固定 Worker 线程 + 有界等待队列；`TrySubmit` 不阻塞，容量满快速拒绝；Worker 边界捕获异常；Stop 幂等 | `src/include/xrpc/rpc/worker_pool.h`、`src/rpc/worker_pool.cc` |
+| 请求分发与超额保护 | **已实现 / 已验证** | IO 线程完成协议解码与路由，业务执行移入 Worker；支持全局在途上限和按服务/方法并发上限，超限或队列满返回 `SERVER_OVERLOADED` | `src/rpc/server.cc`、`src/include/xrpc/rpc/server.h` |
+| 完成回到 EventLoop | **已实现 / 已验证** | 响应编码与发送继续通过连接所属 `EventLoop::runInLoop` 执行，Codec/连接上下文只在目标线程访问 | `src/rpc/server.cc` |
+| 超时与迟到完成清理 | **已实现 / 已验证** | 超时在 IO 线程发送 `DEADLINE_EXCEEDED`；业务后续完成仅通过 EventLoop 清理上下文，不重复响应；准入令牌保证恰好释放一次 | `src/rpc/server.cc` |
+| 服务端指标 | **已实现 / 已验证** | 提供 Worker 数、队列长度、活跃 Worker、提交/完成/在途、拒绝数、超时数、平均排队与执行时间快照 | `src/include/xrpc/rpc/server.h`、`src/rpc/server.cc` |
+| 可嵌入了启动/停止接口 | **已实现 / 已验证** | 新增 `Start(ip, port, register_zookeeper)` / `Wait()` / `Stop()`，保留 `Run()` 阻塞入口与 ZooKeeper 注册 | `src/include/xrpc/rpc/server.h`、`src/rpc/server.cc` |
+
+设计文档：[server_concurrency.md](../design/server_concurrency.md)。
+
+### 11.2 新增测试与验证结果
+
+- 新增 `tests/test_worker_pool.cc`、`tests/test_server_concurrency.cc`。
+- 覆盖：同连接并发业务执行、队列满拒绝、按方法并发限制、服务端超时隔离与恢复、业务异常隔离、Legacy 经 Worker 调用、指标快照。
+- Debug CTest：8/8 通过。
+- ASan + UBSan CTest：8/8 通过。
+- TSan CTest：8/8 通过。
+
+### 11.3 已知限制
+
+- 未执行性能 Benchmark，不宣称吞吐/延迟结论。
+- 业务服务实现需保证线程安全。
+- Legacy 协议无 request_id，单连接多个并发 Legacy 请求可能乱序返回；并发精确关联应使用 XRpc。
+- 异步业务永久不调用 `done` 时上下文仍保留至服务关闭。
+- 客户端连接池/共享 EventLoop、ZK 异步发现与 Phase 5 服务治理仍为后续工作。
