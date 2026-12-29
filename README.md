@@ -10,6 +10,7 @@
 - **RCU 无锁路由缓存**：读路径使用 `atomic_load<shared_ptr>` 零锁读取，写路径使用 Copy-on-Write + `atomic_store` 原子替换
 - **全链路可观测性**：9 阶段耗时统计 + 固定桶直方图，支持 P50/P95/P99 分位数计算、瓶颈诊断和长尾告警
 - **Protobuf 生态兼容**：RPC 调用接口兼容 Protobuf Service 体系，可直接使用 protoc 生成的 Stub 代码
+- **异步调用 Runtime**：支持 `Future/Promise`、`PendingRequest` 状态机、请求级 Deadline、取消与同一连接多请求并发（XRpc 按 request_id 匹配，Legacy 保持 FIFO 兼容）
 
 ## 依赖
 
@@ -167,10 +168,10 @@ int main(int argc, char** argv) {
 #include "xrpc/rpc/channel.h"
 #include "xrpc/rpc/controller.h"
 
-// ZK 模式
-example::UserServiceRpc_Stub stub(new RpcChannel(false));
-// 直连模式
-example::UserServiceRpc_Stub stub(new RpcChannel("127.0.0.1", 8000, false));
+// ZK 模式示例：RpcChannel channel(false, false);
+// 直连模式示例：RpcChannel channel("127.0.0.1", 8000, false);
+RpcChannel channel("127.0.0.1", 8000, false);
+example::UserServiceRpc_Stub stub(&channel);
 
 example::LoginRequest request;
 request.set_name("zhangsan");
@@ -180,6 +181,14 @@ example::LoginResponse response;
 Controller controller;
 
 stub.Login(&controller, &request, &response, nullptr);
+
+// 异步调用（返回 Future<Response>）
+auto future = channel.CallMethodAsync<example::LoginResponse>(
+    example::UserServiceRpc::descriptor()->FindMethodByName("Login"),
+    &request, std::chrono::milliseconds(1000));
+// 可在其他线程 Wait/Get，或通过 Then 注册完成回调
+RpcStatus status;
+example::LoginResponse async_response = future.Get(&status);
 
 if (controller.Failed()) {
   std::cout << "RPC failed: " << controller.ErrorText() << std::endl;

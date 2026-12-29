@@ -98,7 +98,13 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
         conn_weak_(conn),
         conn_name_(conn ? conn->name() : std::string()),
         registry_(std::move(registry)),
-        oneway_(oneway) {}
+        oneway_(oneway) {
+    if (request_meta_.timeout > 0) {
+      auto deadline = std::chrono::steady_clock::now() +
+                      std::chrono::milliseconds(request_meta_.timeout);
+      controller_.SetDeadline(deadline);
+    }
+  }
 
   google::protobuf::Message* request() { return request_.get(); }
   google::protobuf::Message* response() { return response_.get(); }
@@ -110,6 +116,7 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
   void Complete();
   void CompleteWithError(RpcErrorCode code, const std::string& message);
   void OnConnectionClosed();
+  void OnDeadlineExceeded();
 
  private:
   void PostFinish();
@@ -124,6 +131,7 @@ class ServerCallContext : public std::enable_shared_from_this<ServerCallContext>
   uint64_t key_ = 0;
   bool oneway_ = false;
   std::atomic<bool> completed_{false};
+  std::atomic<bool> business_finished_{false};
   std::atomic<bool> connection_closed_{false};
   std::atomic<int32_t> error_code_{0};
   std::mutex error_mutex_;
@@ -202,7 +210,9 @@ void PendingRegistry::Shutdown() {
 }
 
 void ServerCallContext::Complete() {
+  business_finished_.store(true, std::memory_order_release);
   if (completed_.exchange(true, std::memory_order_acq_rel)) {
+    if (registry_) registry_->OnCompleted(key_);
     return;
   }
   PostFinish();
@@ -210,7 +220,9 @@ void ServerCallContext::Complete() {
 
 void ServerCallContext::CompleteWithError(RpcErrorCode code,
                                           const std::string& message) {
+  business_finished_.store(true, std::memory_order_release);
   if (completed_.exchange(true, std::memory_order_acq_rel)) {
+    if (registry_) registry_->OnCompleted(key_);
     return;
   }
   error_code_.store(static_cast<int32_t>(code), std::memory_order_release);
@@ -225,14 +237,33 @@ void ServerCallContext::OnConnectionClosed() {
   connection_closed_.store(true, std::memory_order_release);
 }
 
+void ServerCallContext::OnDeadlineExceeded() {
+  if (completed_.exchange(true, std::memory_order_acq_rel)) return;
+  // Timeout may fire while asynchronous business code still owns request/
+  // response pointers. Send the deadline response but keep the context alive
+  // until business calls done (or server shutdown) to avoid use-after-free.
+  controller_.StartCancel();
+  error_code_.store(static_cast<int32_t>(RpcErrorCode::kDeadlineExceeded),
+                    std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    error_message_ = "server execution deadline exceeded";
+  }
+  PostFinish();
+}
+
 void ServerCallContext::PostFinish() {
   if (connection_closed_.load(std::memory_order_acquire)) {
-    if (registry_) registry_->OnCompleted(key_);
+    if (business_finished_.load(std::memory_order_acquire) && registry_) {
+      registry_->OnCompleted(key_);
+    }
     return;
   }
   auto conn = conn_weak_.lock();
   if (!conn || !conn->connected()) {
-    if (registry_) registry_->OnCompleted(key_);
+    if (business_finished_.load(std::memory_order_acquire) && registry_) {
+      registry_->OnCompleted(key_);
+    }
     return;
   }
   auto self = shared_from_this();
@@ -241,7 +272,9 @@ void ServerCallContext::PostFinish() {
 
 void ServerCallContext::FinishOnLoop() {
   auto finish = [&]() {
-    if (registry_) registry_->OnCompleted(key_);
+    if (business_finished_.load(std::memory_order_acquire) && registry_) {
+      registry_->OnCompleted(key_);
+    }
   };
 
   auto conn = conn_weak_.lock();
@@ -567,6 +600,13 @@ void RpcServer::OnMessage(const muduo::net::TcpConnectionPtr& conn,
     auto closure = std::make_shared<CompletionClosure>(call_ctx);
     uint64_t key = impl_->registry->Add(call_ctx, closure);
     call_ctx->SetPending(key);
+
+    if (msg.timeout > 0) {
+      std::weak_ptr<ServerCallContext> weak_ctx = call_ctx;
+      conn->getLoop()->runAfter(msg.timeout / 1000.0, [weak_ctx]() {
+        if (auto ctx = weak_ctx.lock()) ctx->OnDeadlineExceeded();
+      });
+    }
 
     try {
       service->CallMethod(method, call_ctx->controller(), call_ctx->request(),

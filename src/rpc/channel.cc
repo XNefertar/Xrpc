@@ -13,13 +13,21 @@
 #include <google/protobuf/message.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "xrpc/codec/codec_factory.h"
@@ -36,15 +44,16 @@
 #include "xrpc/rpc/controller.h"
 #include "xrpc/rpc/error_code.h"
 
-using xrpc::FixedHeader;
-using xrpc::ValidateFixedHeader;
+using xrpc::ClientFrameSize;
 using xrpc::kFixedHeaderSize;
-using xrpc::kMaxFrameSize;
 
 namespace {
 
-int RemainingMs(std::chrono::steady_clock::time_point deadline) {
-  auto now = std::chrono::steady_clock::now();
+using Clock = std::chrono::steady_clock;
+using TimePoint = Clock::time_point;
+
+int RemainingMs(TimePoint deadline) {
+  auto now = Clock::now();
   if (now >= deadline) return 0;
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - now)
@@ -52,42 +61,6 @@ int RemainingMs(std::chrono::steady_clock::time_point deadline) {
   if (ms <= 0) return 1;
   if (ms > INT_MAX) return INT_MAX;
   return static_cast<int>(ms);
-}
-
-bool WaitFd(int fd, short events, std::chrono::steady_clock::time_point deadline,
-            std::string& error) {
-  while (true) {
-    int timeout = RemainingMs(deadline);
-    if (timeout <= 0) {
-      error = "deadline exceeded";
-      return false;
-    }
-    pollfd pfd;
-    pfd.fd = fd;
-    pfd.events = events;
-    pfd.revents = 0;
-    int ret = poll(&pfd, 1, timeout);
-    if (ret > 0) {
-      if (pfd.revents & POLLNVAL) {
-        error = "invalid socket";
-        return false;
-      }
-      return true;
-    }
-    if (ret == 0) {
-      error = "deadline exceeded";
-      return false;
-    }
-    if (errno == EINTR) continue;
-    error = std::string("poll error: ") + strerror(errno);
-    return false;
-  }
-}
-
-bool SetNonBlocking(int fd) {
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0) return false;
-  return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
 uint32_t LoadTimeoutMs() {
@@ -102,270 +75,911 @@ uint32_t LoadTimeoutMs() {
   return static_cast<uint32_t>(parsed);
 }
 
-struct DoneGuard {
-  google::protobuf::Closure* done;
-  explicit DoneGuard(google::protobuf::Closure* d) : done(d) {}
-  ~DoneGuard() {
-    if (done != nullptr) {
-      done->Run();
-    }
+bool SetNonBlocking(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) return false;
+  return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+bool CreateWakePipe(int fds[2]) {
+  if (pipe(fds) != 0) return false;
+  for (int i = 0; i < 2; ++i) {
+    SetNonBlocking(fds[i]);
+    int flags = fcntl(fds[i], F_GETFD, 0);
+    if (flags >= 0) fcntl(fds[i], F_SETFD, flags | FD_CLOEXEC);
   }
-  DoneGuard(const DoneGuard&) = delete;
-  DoneGuard& operator=(const DoneGuard&) = delete;
+  return true;
+}
+
+RpcErrorCode FromCodecError(int code) {
+  switch (code) {
+    case xrpc::kCodecInvalidMagic:
+    case xrpc::kCodecOversized:
+    case xrpc::kCodecParseError:
+      return RpcErrorCode::kInvalidFrame;
+    default:
+      return RpcErrorCode::kProtocolError;
+  }
+}
+
+RpcErrorCode FromServerRetCode(int32_t ret_code, const std::string& error_msg,
+                               std::string* out_message) {
+  if (ret_code == 0) {
+    *out_message = error_msg;
+    return RpcErrorCode::kOk;
+  }
+  RpcErrorCode code = RpcErrorCode::kInternalError;
+  if (ret_code >= static_cast<int32_t>(RpcErrorCode::kInvalidFrame) &&
+      ret_code <= static_cast<int32_t>(RpcErrorCode::kProtocolError)) {
+    code = static_cast<RpcErrorCode>(ret_code);
+  }
+  if (!error_msg.empty()) {
+    *out_message = error_msg;
+  } else if (code != RpcErrorCode::kInternalError) {
+    *out_message = RpcErrorCodeName(code);
+  } else {
+    *out_message = "server returned error code " + std::to_string(ret_code);
+  }
+  return code;
+}
+
+struct SyncWaiter {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool complete = false;
+  std::atomic<bool> done_called{false};
 };
 
-}  // namespace
+struct AsyncTask {
+  enum class Type { kSubmit, kCancel } type = Type::kSubmit;
+  std::shared_ptr<PendingRequest> pending;
+  std::string target_ip;
+  uint16_t target_port = 0;
+  uint64_t cancel_id = 0;
+};
 
-RpcChannel::RpcChannel(bool connectNow, bool useXrpc)
-    : m_clientfd(-1),
-      m_idx(0),
-      _useXrpcProtocol(useXrpc) {
-  _clientCodec = CodecFactory::CreateClientCodec(useXrpc);
-  (void)connectNow;  // 地址尚未确定；实际连接在首次 CallMethod 或直连构造中完成
-}
-
-RpcChannel::RpcChannel(const std::string& ip, uint16_t port, bool useXrpc)
-    : m_clientfd(-1),
-      m_ip(ip),
-      m_port(port),
-      m_idx(0),
-      _useXrpcProtocol(useXrpc),
-      _directMode(true) {
-  _clientCodec = CodecFactory::CreateClientCodec(useXrpc);
-  std::string error;
-  TimePoint deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(LoadTimeoutMs());
-  if (!newConnect(m_ip.c_str(), m_port, deadline, error)) {
-    LOG(ERROR) << "Direct connect to " << ip << ":" << port
-               << " failed: " << error;
-  }
-}
-
-RpcChannel::~RpcChannel() {
-  std::lock_guard<std::mutex> lock(_callMutex);
-  if (m_clientfd >= 0) {
-    close(m_clientfd);
-    m_clientfd = -1;
-  }
-  _zkClient.reset();
-  _loadBalancer.reset();
-  _clientCodec.reset();
-}
-
-void RpcChannel::closeConnection(bool reset_discovery) {
-  if (m_clientfd >= 0) {
-    close(m_clientfd);
-    m_clientfd = -1;
-  }
-  if (reset_discovery && !_directMode) {
-    m_ip.clear();
-    m_port = 0;
-    m_idx = 0;
-  }
-}
-
-bool RpcChannel::RecvExact(int fd, char* buf, size_t size, TimePoint deadline,
-                           std::string& error) {
-  size_t total_read = 0;
-  while (total_read < size) {
-    ssize_t ret = recv(fd, buf + total_read, size - total_read, 0);
-    if (ret > 0) {
-      total_read += static_cast<size_t>(ret);
-      continue;
+// One I/O thread per RpcChannel. Handles nonblocking connect, multiplexed
+// requests, response matching, deadline timers and connection-close cleanup.
+class AsyncRuntime {
+ public:
+  AsyncRuntime(bool use_xrpc, ClientCodec* codec,
+               std::function<void()> invalidate_endpoint)
+      : use_xrpc_(use_xrpc),
+        codec_(codec),
+        invalidate_endpoint_(std::move(invalidate_endpoint)),
+        decode_context_(std::make_shared<ClientContext>()) {
+    decode_context_->request_id = 0;
+    if (!CreateWakePipe(wake_fds_)) {
+      LOG(ERROR) << "failed to create wake pipe for RpcChannel";
+      wake_fds_[0] = wake_fds_[1] = -1;
     }
-    if (ret == 0) {
-      error = "connection closed";
-      return false;
-    }
-    if (errno == EINTR) continue;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      if (!WaitFd(fd, POLLIN, deadline, error)) return false;
-      continue;
-    }
-    error = std::string("recv error: ") + strerror(errno);
-    return false;
-  }
-  return true;
-}
-
-bool RpcChannel::SendAll(int fd, const char* data, size_t len,
-                         TimePoint deadline, std::string& error) {
-  size_t sent = 0;
-  while (sent < len) {
-    ssize_t ret = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-    if (ret > 0) {
-      sent += static_cast<size_t>(ret);
-      continue;
-    }
-    if (ret == 0) {
-      error = "send returned zero";
-      return false;
-    }
-    if (errno == EINTR) continue;
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      if (!WaitFd(fd, POLLOUT, deadline, error)) return false;
-      continue;
-    }
-    error = std::string("send error: ") + strerror(errno);
-    return false;
-  }
-  return true;
-}
-
-bool RpcChannel::newConnect(const char* ip, uint16_t port, TimePoint deadline,
-                            std::string& error) {
-  if (ip == nullptr || port == 0) {
-    error = "invalid server address";
-    return false;
-  }
-  int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
-    error = std::string("socket error: ") + strerror(errno);
-    return false;
-  }
-  if (!SetNonBlocking(fd)) {
-    error = std::string("fcntl error: ") + strerror(errno);
-    close(fd);
-    return false;
-  }
-  int one = 1;
-  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-  sockaddr_in server_addr;
-  std::memset(&server_addr, 0, sizeof(server_addr));
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons(port);
-  if (inet_pton(AF_INET, ip, &server_addr.sin_addr) != 1) {
-    error = "invalid ip address";
-    close(fd);
-    return false;
+    io_thread_ = std::thread([this]() { Run(); });
   }
 
-  int ret = connect(fd, reinterpret_cast<sockaddr*>(&server_addr),
-                    sizeof(server_addr));
-  if (ret < 0 && errno != EINPROGRESS) {
-    error = std::string("connect error: ") + strerror(errno);
-    close(fd);
-    return false;
-  }
-  if (ret < 0) {
-    std::string wait_error;
-    if (!WaitFd(fd, POLLOUT, deadline, wait_error)) {
-      error = wait_error;
-      close(fd);
-      return false;
-    }
-    int so_error = 0;
-    socklen_t len = sizeof(so_error);
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0 ||
-        so_error != 0) {
-      error = std::string("connect failed: ") +
-              strerror(so_error == 0 ? errno : so_error);
-      close(fd);
-      return false;
-    }
-  }
-  m_clientfd = fd;
-  return true;
-}
+  ~AsyncRuntime() { Stop(); }
 
-std::string RpcChannel::QueryServiceHost(ZookeeperClient* zkclient,
-                                         const std::string& service,
-                                         const std::string& method, int& idx) {
-  std::string method_path = "/" + service + "/" + method;
-  std::vector<std::string> routeNodes =
-      RouteManager::GetInstance()->GetRouteNodes(method_path);
-  if (routeNodes.empty()) {
-    RouteManager::GetInstance()->UpdateRouteTable(method_path, zkclient, true);
-    routeNodes = RouteManager::GetInstance()->GetRouteNodes(method_path);
-  }
-  if (routeNodes.empty()) {
-    LOG(ERROR) << method_path + " is not exist!";
-    return "";
+  AsyncRuntime(const AsyncRuntime&) = delete;
+  AsyncRuntime& operator=(const AsyncRuntime&) = delete;
+
+  void Submit(const std::shared_ptr<PendingRequest>& pending,
+              const std::string& ip, uint16_t port) {
+    if (!pending) return;
+    if (stopping_.load(std::memory_order_acquire)) {
+      RpcReply reply;
+      reply.request_id = pending->request_id();
+      reply.status = RpcStatus::Error(RpcErrorCode::kCancelled,
+                                      "channel is stopping");
+      pending->Complete(RequestState::kCancelled, std::move(reply));
+      return;
+    }
+    AsyncTask task;
+    task.type = AsyncTask::Type::kSubmit;
+    task.pending = pending;
+    task.target_ip = ip;
+    task.target_port = port;
+    {
+      std::lock_guard<std::mutex> lock(task_mutex_);
+      tasks_.push_back(std::move(task));
+    }
+    Wake();
   }
 
-  if (!_loadBalancer) {
-    std::string lb_type = Application::GetConfig().Load("loadbalancer");
-    if (lb_type == "roundrobin") {
-      _loadBalancer = std::make_unique<RoundRobinLoadBalancer>();
-    } else {
-      _loadBalancer = std::make_unique<RandomLoadBalancer>();
+  void Cancel(uint64_t request_id) {
+    if (stopping_.load(std::memory_order_acquire)) return;
+    AsyncTask task;
+    task.type = AsyncTask::Type::kCancel;
+    task.cancel_id = request_id;
+    {
+      std::lock_guard<std::mutex> lock(task_mutex_);
+      tasks_.push_back(std::move(task));
+    }
+    Wake();
+  }
+
+  bool IsOnIoThread() const {
+    return io_thread_.joinable() &&
+           io_thread_.get_id() == std::this_thread::get_id();
+  }
+
+  void Stop() {
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+    stopping_.store(true, std::memory_order_release);
+    Wake();
+    if (io_thread_.joinable()) {
+      if (io_thread_.get_id() == std::this_thread::get_id()) {
+        io_thread_.detach();
+      } else {
+        io_thread_.join();
+      }
+    }
+    if (wake_fds_[0] >= 0) {
+      close(wake_fds_[0]);
+      wake_fds_[0] = -1;
+    }
+    if (wake_fds_[1] >= 0) {
+      close(wake_fds_[1]);
+      wake_fds_[1] = -1;
     }
   }
 
-  std::string host_data;
-  {
-    ScopedTimer lb(RuntimeStats::LOAD_BALANCE);
-    host_data = _loadBalancer->Select(routeNodes);
-  }
-  if (host_data.empty()) {
-    LOG(ERROR) << method_path + " load balancer returned empty";
-    return "";
-  }
-  size_t colon = host_data.rfind(':');
-  if (colon == std::string::npos || colon == 0 ||
-      colon + 1 >= host_data.size()) {
-    LOG(ERROR) << method_path + " address is invalid!";
-    return "";
-  }
-  std::string port_str = host_data.substr(colon + 1);
-  char* end = nullptr;
-  long parsed_port = std::strtol(port_str.c_str(), &end, 10);
-  if (end == port_str.c_str() || *end != '\0' || parsed_port <= 0 ||
-      parsed_port > 65535) {
-    LOG(ERROR) << method_path + " port is invalid!";
-    return "";
-  }
-  idx = static_cast<int>(colon);
-  return host_data;
-}
+ private:
+  enum class ConnState { kDisconnected, kConnecting, kConnected };
 
-bool RpcChannel::ensureConnected(const std::string& service,
-                                 const std::string& method, TimePoint deadline,
-                                 std::string& error) {
-  if (m_clientfd >= 0) return true;
+  void Wake() {
+    int fd = wake_fds_[1];
+    if (fd < 0) return;
+    char byte = 1;
+    ssize_t n = write(fd, &byte, 1);
+    (void)n;  // EAGAIN means a wake byte is already pending.
+  }
 
-  if (_directMode) {
-    if (!newConnect(m_ip.c_str(), m_port, deadline, error)) {
-      return false;
+  void DrainWake() {
+    int fd = wake_fds_[0];
+    if (fd < 0) return;
+    char buf[256];
+    while (true) {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      if (n > 0) continue;
+      if (n < 0 && errno == EINTR) continue;
+      break;
+    }
+  }
+
+  void CompleteRequest(const std::shared_ptr<PendingRequest>& req,
+                       RequestState terminal, const RpcStatus& status,
+                       int32_t ret_code, std::string body) {
+    if (!req) return;
+    pending_.erase(req->request_id());
+    RpcReply reply;
+    reply.status = status;
+    reply.request_id = req->request_id();
+    reply.ret_code = ret_code;
+    reply.body = std::move(body);
+    req->Complete(terminal, std::move(reply));
+  }
+
+  void FailAllPending(RequestState terminal, const RpcStatus& status) {
+    auto all = std::move(pending_);
+    pending_.clear();
+    legacy_order_.clear();
+    for (auto& kv : all) {
+      if (!kv.second) continue;
+      RpcReply reply;
+      reply.status = status;
+      reply.request_id = kv.second->request_id();
+      kv.second->Complete(terminal, std::move(reply));
+    }
+  }
+
+  bool ProcessFrames() {
+    while (in_buf_.ReadableBytes() > 0) {
+      int frame_size = ClientFrameSize(use_xrpc_, in_buf_);
+      if (frame_size == 0) return true;
+      if (frame_size < 0) {
+        CloseConnection(RpcStatus::Error(FromCodecError(frame_size),
+                                         "invalid response frame"),
+                        RequestState::kFailed);
+        return false;
+      }
+      ProtocolMessage msg;
+      int decode_ret =
+          codec_->ZeroCopyDecode(decode_context_, in_buf_, msg);
+      if (decode_ret != xrpc::kCodecOk) {
+        CloseConnection(RpcStatus::Error(FromCodecError(decode_ret),
+                                         "decode response failed"),
+                        RequestState::kFailed);
+        return false;
+      }
+      HandleResponse(msg);
     }
     return true;
   }
 
-  if (!_zkClient) {
-    _zkClient = std::make_shared<ZookeeperClient>();
+  void HandleResponse(const ProtocolMessage& msg) {
+    std::shared_ptr<PendingRequest> req;
+    if (use_xrpc_) {
+      auto it = pending_.find(msg.request_id);
+      if (it == pending_.end()) {
+        // Duplicate, unknown or late response after timeout/cancel.
+        LOG(INFO) << "drop unmatched XRpc response request_id="
+                  << msg.request_id;
+        return;
+      }
+      req = it->second;
+    } else {
+      // Legacy has no request_id; preserve FIFO matching semantics.
+      while (!legacy_order_.empty()) {
+        uint64_t id = legacy_order_.front();
+        legacy_order_.pop_front();
+        auto it = pending_.find(id);
+        if (it != pending_.end()) {
+          req = it->second;
+          break;
+        }
+      }
+      if (!req) {
+        LOG(INFO) << "drop unmatched Legacy response";
+        return;
+      }
+    }
+
+    std::string error_message;
+    RpcErrorCode code =
+        FromServerRetCode(msg.ret_code, msg.error_msg, &error_message);
+    RpcStatus status = code == RpcErrorCode::kOk
+                           ? RpcStatus::Ok()
+                           : RpcStatus::Error(code, error_message);
+    RequestState terminal =
+        code == RpcErrorCode::kOk ? RequestState::kCompleted
+                                  : RequestState::kFailed;
+    CompleteRequest(req, terminal, status, msg.ret_code, msg.body);
   }
-  {
-    ScopedTimer zk(RuntimeStats::ZK_QUERY);
+
+  void HandleRead() {
+    if (fd_ < 0 || conn_state_ != ConnState::kConnected) return;
+    char buf[65536];
+    while (true) {
+      ssize_t n = recv(fd_, buf, sizeof(buf), 0);
+      if (n > 0) {
+        in_buf_.Append(buf, static_cast<size_t>(n));
+        if (!ProcessFrames()) return;
+        continue;
+      }
+      if (n == 0) {
+        CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                         "connection closed by peer"),
+                        RequestState::kFailed);
+        return;
+      }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+      CloseConnection(
+          RpcStatus::Error(RpcErrorCode::kConnectionClosed, strerror(errno)),
+          RequestState::kFailed);
+      return;
+    }
+  }
+
+  void FlushOutput() {
+    if (fd_ < 0 || conn_state_ != ConnState::kConnected) return;
+    while (out_offset_ < out_buf_.size()) {
+      ssize_t n = send(fd_, out_buf_.data() + out_offset_,
+                       out_buf_.size() - out_offset_, MSG_NOSIGNAL);
+      if (n > 0) {
+        out_offset_ += static_cast<size_t>(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+      CloseConnection(
+          RpcStatus::Error(RpcErrorCode::kConnectionClosed, "send failed"),
+          RequestState::kFailed);
+      return;
+    }
+    if (out_offset_ == out_buf_.size()) {
+      out_buf_.clear();
+      out_offset_ = 0;
+    }
+  }
+
+  void HandleConnectWritable() {
+    if (fd_ < 0) return;
+    if (conn_state_ == ConnState::kConnecting) {
+      int so_error = 0;
+      socklen_t len = sizeof(so_error);
+      if (getsockopt(fd_, SOL_SOCKET, SO_ERROR, &so_error, &len) != 0) {
+        so_error = errno;
+      }
+      if (so_error != 0) {
+        CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                         std::string("connect failed: ") +
+                                             strerror(so_error)),
+                        RequestState::kFailed);
+        return;
+      }
+      conn_state_ = ConnState::kConnected;
+    }
+    FlushOutput();
+  }
+
+  void StartConnect(const std::string& ip, uint16_t port) {
+    if (fd_ >= 0) {
+      close(fd_);
+      fd_ = -1;
+    }
+    in_buf_.Skip(in_buf_.ReadableBytes());
+    current_ip_ = ip;
+    current_port_ = port;
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+      CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                       std::string("socket failed: ") +
+                                           strerror(errno)),
+                      RequestState::kFailed);
+      return;
+    }
+    if (!SetNonBlocking(fd)) {
+      close(fd);
+      CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                       "fcntl failed"),
+                      RequestState::kFailed);
+      return;
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+      close(fd);
+      CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                       "invalid server ip: " + ip),
+                      RequestState::kFailed);
+      return;
+    }
+    int ret = connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (ret < 0 && errno != EINPROGRESS) {
+      std::string message = std::string("connect failed: ") + strerror(errno);
+      close(fd);
+      CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed, message),
+                      RequestState::kFailed);
+      return;
+    }
+    fd_ = fd;
+    conn_state_ = (ret == 0) ? ConnState::kConnected : ConnState::kConnecting;
+    if (conn_state_ == ConnState::kConnected) FlushOutput();
+  }
+
+  void CloseConnection(const RpcStatus& status, RequestState terminal_state) {
+    if (fd_ >= 0) {
+      close(fd_);
+      fd_ = -1;
+    }
+    conn_state_ = ConnState::kDisconnected;
+    current_ip_.clear();
+    current_port_ = 0;
+    in_buf_.Skip(in_buf_.ReadableBytes());
+    out_buf_.clear();
+    out_offset_ = 0;
+    FailAllPending(terminal_state, status);
+    if (invalidate_endpoint_) invalidate_endpoint_();
+  }
+
+  void CancelPending(uint64_t request_id) {
+    auto it = pending_.find(request_id);
+    if (it == pending_.end()) return;
+    auto req = it->second;
+    CompleteRequest(req, RequestState::kCancelled,
+                    RpcStatus::Error(RpcErrorCode::kCancelled,
+                                     "request cancelled"),
+                    0, "");
+  }
+
+  void ProcessTasks() {
+    std::vector<AsyncTask> local;
+    {
+      std::lock_guard<std::mutex> lock(task_mutex_);
+      local.swap(tasks_);
+    }
+    for (auto& task : local) {
+      if (task.type == AsyncTask::Type::kCancel) {
+        if (!stopping_.load(std::memory_order_acquire)) {
+          CancelPending(task.cancel_id);
+        }
+        continue;
+      }
+      if (!task.pending) continue;
+      if (stopping_.load(std::memory_order_acquire)) {
+        RpcReply reply;
+        reply.request_id = task.pending->request_id();
+        reply.status = RpcStatus::Error(RpcErrorCode::kCancelled,
+                                        "channel is stopping");
+        task.pending->Complete(RequestState::kCancelled, std::move(reply));
+        continue;
+      }
+      if (task.pending->state() != RequestState::kCreated) continue;
+      if (task.pending->deadline() <= Clock::now()) {
+        task.pending->Complete(
+            RequestState::kTimedOut,
+            RpcReply{RpcStatus::Error(RpcErrorCode::kDeadlineExceeded,
+                                      "client deadline exceeded"),
+                     task.pending->request_id(), 0, ""});
+        continue;
+      }
+      if (task.target_ip.empty() || task.target_port == 0) {
+        task.pending->Complete(
+            RequestState::kFailed,
+            RpcReply{RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                      "invalid endpoint"),
+                     task.pending->request_id(), 0, ""});
+        continue;
+      }
+
+      if (conn_state_ != ConnState::kDisconnected &&
+          (current_ip_ != task.target_ip ||
+           current_port_ != task.target_port)) {
+        CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                         "target endpoint changed"),
+                        RequestState::kFailed);
+      }
+
+      NoncontiguousBuffer encoded;
+      int encode_ret = codec_->ZeroCopyEncode(task.pending->context,
+                                              task.pending->request_message,
+                                              encoded);
+      if (encode_ret != xrpc::kCodecOk) {
+        task.pending->Complete(
+            RequestState::kFailed,
+            RpcReply{RpcStatus::Error(RpcErrorCode::kSerializeFailed,
+                                      "encode request failed"),
+                     task.pending->request_id(), 0, ""});
+        continue;
+      }
+      if (!task.pending->TryDispatch()) continue;
+
+      pending_[task.pending->request_id()] = task.pending;
+      if (!use_xrpc_) {
+        legacy_order_.push_back(task.pending->request_id());
+      }
+      out_buf_.append(encoded.ToString());
+      if (conn_state_ == ConnState::kDisconnected) {
+        StartConnect(task.target_ip, task.target_port);
+      } else if (conn_state_ == ConnState::kConnected) {
+        FlushOutput();
+      }
+    }
+  }
+
+  void ProcessDeadlines() {
+    if (pending_.empty()) return;
+    TimePoint now = Clock::now();
+    std::vector<std::shared_ptr<PendingRequest>> expired;
+    for (auto& kv : pending_) {
+      if (kv.second && kv.second->deadline() <= now) {
+        expired.push_back(kv.second);
+      }
+    }
+    for (auto& req : expired) {
+      CompleteRequest(req, RequestState::kTimedOut,
+                      RpcStatus::Error(RpcErrorCode::kDeadlineExceeded,
+                                       "client deadline exceeded"),
+                      0, "");
+    }
+  }
+
+  int ComputePollTimeoutMs() const {
+    if (pending_.empty()) return 100;
+    TimePoint earliest = Clock::now() +
+                         std::chrono::hours(24);
+    for (const auto& kv : pending_) {
+      if (kv.second && kv.second->deadline() < earliest) {
+        earliest = kv.second->deadline();
+      }
+    }
+    auto now = Clock::now();
+    if (earliest <= now) return 0;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  earliest - now)
+                  .count();
+    if (ms <= 0) return 0;
+    if (ms > 1000) return 1000;
+    return static_cast<int>(ms);
+  }
+
+  void DrainRemainingTasksAsCancelled() {
+    std::vector<AsyncTask> local;
+    {
+      std::lock_guard<std::mutex> lock(task_mutex_);
+      local.swap(tasks_);
+    }
+    for (auto& task : local) {
+      if (task.pending) {
+        task.pending->Complete(
+            RequestState::kCancelled,
+            RpcReply{RpcStatus::Error(RpcErrorCode::kCancelled,
+                                      "channel is stopping"),
+                     task.pending->request_id(), 0, ""});
+      }
+    }
+  }
+
+  void Run() {
+    while (true) {
+      ProcessTasks();
+      if (stopping_.load(std::memory_order_acquire)) break;
+      ProcessDeadlines();
+      if (stopping_.load(std::memory_order_acquire)) break;
+
+      pollfd fds[2];
+      std::memset(fds, 0, sizeof(fds));
+      int nfds = 0;
+      if (wake_fds_[0] >= 0) {
+        fds[nfds].fd = wake_fds_[0];
+        fds[nfds].events = POLLIN;
+        ++nfds;
+      }
+      int socket_index = -1;
+      if (fd_ >= 0) {
+        socket_index = nfds;
+        fds[nfds].fd = fd_;
+        fds[nfds].events = 0;
+        if (conn_state_ == ConnState::kConnecting) {
+          fds[nfds].events |= POLLOUT;
+        } else if (conn_state_ == ConnState::kConnected) {
+          fds[nfds].events |= POLLIN;
+          if (out_offset_ < out_buf_.size()) fds[nfds].events |= POLLOUT;
+        }
+        ++nfds;
+      }
+
+      int timeout = ComputePollTimeoutMs();
+      int ret = poll(fds, nfds, timeout);
+      if (ret < 0) {
+        if (errno == EINTR) continue;
+        CloseConnection(RpcStatus::Error(RpcErrorCode::kInternalError,
+                                         std::string("poll failed: ") +
+                                             strerror(errno)),
+                        RequestState::kFailed);
+        break;
+      }
+      if (ret == 0) continue;
+
+      if (wake_fds_[0] >= 0 && (fds[0].revents & POLLIN)) {
+        DrainWake();
+      }
+      if (socket_index >= 0 && (fds[socket_index].revents & (POLLERR | POLLNVAL))) {
+        CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                         "socket error"),
+                        RequestState::kFailed);
+        continue;
+      }
+      if (socket_index >= 0 &&
+          (fds[socket_index].revents & POLLOUT)) {
+        HandleConnectWritable();
+      }
+      if (socket_index >= 0 && fd_ >= 0 &&
+          (fds[socket_index].revents & POLLIN)) {
+        HandleRead();
+      }
+      if (socket_index >= 0 &&
+          (fds[socket_index].revents & POLLHUP) &&
+          conn_state_ == ConnState::kConnected &&
+          !(fds[socket_index].revents & POLLIN)) {
+        CloseConnection(RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                         "connection hang up"),
+                        RequestState::kFailed);
+      }
+    }
+    DrainRemainingTasksAsCancelled();
+    FailAllPending(RequestState::kCancelled,
+                   RpcStatus::Error(RpcErrorCode::kCancelled,
+                                    "channel is stopping"));
+    if (fd_ >= 0) {
+      close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  bool use_xrpc_;
+  ClientCodec* codec_;
+  std::function<void()> invalidate_endpoint_;
+  std::shared_ptr<ClientContext> decode_context_;
+
+  int wake_fds_[2] = {-1, -1};
+  std::thread io_thread_;
+  std::atomic<bool> stopping_{false};
+  std::atomic<bool> stopped_{false};
+  std::mutex task_mutex_;
+  std::vector<AsyncTask> tasks_;
+
+  // I/O-thread-only state.
+  int fd_ = -1;
+  ConnState conn_state_ = ConnState::kDisconnected;
+  std::string current_ip_;
+  uint16_t current_port_ = 0;
+  std::string out_buf_;
+  size_t out_offset_ = 0;
+  NoncontiguousBuffer in_buf_;
+  std::unordered_map<uint64_t, std::shared_ptr<PendingRequest>> pending_;
+  std::deque<uint64_t> legacy_order_;
+};
+
+}  // namespace
+
+struct RpcChannel::Impl {
+  bool use_xrpc = false;
+  bool direct_mode = false;
+  std::string direct_ip;
+  uint16_t direct_port = 0;
+
+  std::unique_ptr<ClientCodec> client_codec;
+  std::shared_ptr<ZookeeperClient> zk_client;
+  std::unique_ptr<LoadBalancer> load_balancer;
+  std::mutex endpoint_mutex;
+  std::string resolved_ip;
+  uint16_t resolved_port = 0;
+  std::atomic<bool> endpoint_stale{false};
+
+  std::atomic<uint64_t> next_request_id{1};
+  std::mutex runtime_mutex;
+  std::shared_ptr<AsyncRuntime> runtime;
+
+  bool ResolveEndpoint(const std::string& service, const std::string& method,
+                       TimePoint deadline, std::string* ip, uint16_t* port,
+                       RpcStatus* status) {
+    if (direct_mode) {
+      if (direct_ip.empty() || direct_port == 0) {
+        *status = RpcStatus::Error(RpcErrorCode::kInvalidFrame,
+                                   "invalid direct server address");
+        return false;
+      }
+      *ip = direct_ip;
+      *port = direct_port;
+      return true;
+    }
+
+    std::lock_guard<std::mutex> lock(endpoint_mutex);
+    if (!endpoint_stale.load(std::memory_order_acquire) &&
+        !resolved_ip.empty() && resolved_port != 0) {
+      *ip = resolved_ip;
+      *port = resolved_port;
+      return true;
+    }
+
+    if (!zk_client) zk_client = std::make_shared<ZookeeperClient>();
     int remaining = RemainingMs(deadline);
     if (remaining <= 0) {
-      error = "deadline exceeded before service discovery";
+      *status = RpcStatus::Error(RpcErrorCode::kDeadlineExceeded,
+                                 "deadline exceeded before service discovery");
       return false;
     }
-    if (!_zkClient->Start(remaining)) {
-      error = "ZooKeeper connect failed";
+    {
+      ScopedTimer zk(RuntimeStats::ZK_QUERY);
+      if (!zk_client->Start(remaining)) {
+        *status = RpcStatus::Error(RpcErrorCode::kConnectionClosed,
+                                   "ZooKeeper connect failed");
+        return false;
+      }
+    }
+
+    std::string method_path = "/" + service + "/" + method;
+    std::vector<std::string> nodes =
+        RouteManager::GetInstance()->GetRouteNodes(method_path);
+    if (nodes.empty()) {
+      {
+        ScopedTimer zk(RuntimeStats::ZK_QUERY);
+        RouteManager::GetInstance()->UpdateRouteTable(method_path,
+                                                       zk_client.get(), true);
+      }
+      nodes = RouteManager::GetInstance()->GetRouteNodes(method_path);
+    }
+    if (nodes.empty()) {
+      *status = RpcStatus::Error(RpcErrorCode::kServiceNotFound,
+                                 method_path + " has no available node");
       return false;
     }
+
+    if (!load_balancer) {
+      std::string lb_type = Application::GetConfig().Load("loadbalancer");
+      if (lb_type == "roundrobin") {
+        load_balancer = std::make_unique<RoundRobinLoadBalancer>();
+      } else {
+        load_balancer = std::make_unique<RandomLoadBalancer>();
+      }
+    }
+
+    std::string host_data;
+    {
+      ScopedTimer lb(RuntimeStats::LOAD_BALANCE);
+      host_data = load_balancer->Select(nodes);
+    }
+    size_t colon = host_data.rfind(':');
+    if (colon == std::string::npos || colon == 0 ||
+        colon + 1 >= host_data.size()) {
+      *status = RpcStatus::Error(RpcErrorCode::kInternalError,
+                                 "load balancer returned invalid address");
+      return false;
+    }
+    std::string port_str = host_data.substr(colon + 1);
+    char* end = nullptr;
+    long parsed = std::strtol(port_str.c_str(), &end, 10);
+    if (end == port_str.c_str() || *end != '\0' || parsed <= 0 ||
+        parsed > 65535) {
+      *status = RpcStatus::Error(RpcErrorCode::kInternalError,
+                                 "load balancer returned invalid port");
+      return false;
+    }
+    resolved_ip = host_data.substr(0, colon);
+    resolved_port = static_cast<uint16_t>(parsed);
+    endpoint_stale.store(false, std::memory_order_release);
+    *ip = resolved_ip;
+    *port = resolved_port;
+    return true;
   }
-  std::string host_data;
+};
+
+RpcChannel::RpcChannel(bool connectNow, bool useXrpc)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->use_xrpc = useXrpc;
+  impl_->client_codec = CodecFactory::CreateClientCodec(useXrpc);
+  (void)connectNow;  // endpoint is resolved lazily on first call
+}
+
+RpcChannel::RpcChannel(const std::string& ip, uint16_t port, bool useXrpc)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->use_xrpc = useXrpc;
+  impl_->direct_mode = true;
+  impl_->direct_ip = ip;
+  impl_->direct_port = port;
+  impl_->client_codec = CodecFactory::CreateClientCodec(useXrpc);
+}
+
+RpcChannel::~RpcChannel() {
+  if (!impl_) return;
+  std::shared_ptr<AsyncRuntime> runtime;
   {
-    ScopedTimer zk(RuntimeStats::ZK_QUERY);
-    host_data = QueryServiceHost(_zkClient.get(), service, method, m_idx);
+    std::lock_guard<std::mutex> lock(impl_->runtime_mutex);
+    runtime.swap(impl_->runtime);
   }
-  if (host_data.empty()) {
-    error = "service discovery returned no available node";
-    return false;
+  if (runtime) runtime->Stop();
+  impl_->client_codec.reset();
+  impl_->zk_client.reset();
+  impl_->load_balancer.reset();
+}
+
+bool RpcChannel::IsOnIoThread() const {
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lock(impl_->runtime_mutex);
+  return impl_->runtime && impl_->runtime->IsOnIoThread();
+}
+
+void RpcChannel::CancelRequest(uint64_t request_id) {
+  if (!impl_ || request_id == 0) return;
+  std::shared_ptr<AsyncRuntime> runtime;
+  {
+    std::lock_guard<std::mutex> lock(impl_->runtime_mutex);
+    runtime = impl_->runtime;
   }
-  std::string ip = host_data.substr(0, m_idx);
-  uint16_t port =
-      static_cast<uint16_t>(std::atoi(host_data.substr(m_idx + 1).c_str()));
-  m_ip = ip;
-  m_port = port;
-  if (!newConnect(m_ip.c_str(), m_port, deadline, error)) {
-    closeConnection(true);
-    return false;
+  if (runtime) runtime->Cancel(request_id);
+}
+
+std::shared_ptr<RpcCallHandle> RpcChannel::StartAsyncCallRaw(
+    const google::protobuf::MethodDescriptor* method,
+    const google::protobuf::Message* request,
+    std::chrono::milliseconds timeout,
+    google::protobuf::RpcController* controller, RpcReplyCallback callback) {
+  auto fail_now = [&](RpcErrorCode code, const std::string& message) {
+    if (callback) {
+      RpcReply reply;
+      reply.status = RpcStatus::Error(code, message);
+      callback(reply);
+    }
+    return nullptr;
+  };
+
+  if (!impl_ || method == nullptr || method->service() == nullptr ||
+      request == nullptr || !callback) {
+    return fail_now(RpcErrorCode::kInvalidFrame, "invalid rpc arguments");
   }
-  return true;
+  if (controller != nullptr && controller->IsCanceled()) {
+    return fail_now(RpcErrorCode::kCancelled, "request cancelled");
+  }
+
+  uint32_t timeout_ms = 0;
+  if (timeout.count() > 0) {
+    long long clamped = std::min<long long>(timeout.count(), 600000);
+    timeout_ms = static_cast<uint32_t>(std::max<long long>(clamped, 1));
+  } else {
+    timeout_ms = LoadTimeoutMs();
+  }
+  TimePoint deadline =
+      Clock::now() + std::chrono::milliseconds(timeout_ms);
+
+  std::string service = method->service()->name();
+  std::string method_name = method->name();
+
+  std::string ip;
+  uint16_t port = 0;
+  RpcStatus endpoint_status;
+  if (!impl_->ResolveEndpoint(service, method_name, deadline, &ip, &port,
+                              &endpoint_status)) {
+    return fail_now(endpoint_status.code,
+                    endpoint_status.message.empty()
+                        ? "service discovery failed"
+                        : endpoint_status.message);
+  }
+
+  std::string body;
+  {
+    ScopedTimer ser(RuntimeStats::SERIALIZE_REQ);
+    if (!request->SerializeToString(&body)) {
+      return fail_now(RpcErrorCode::kSerializeFailed,
+                      "serialize request failed");
+    }
+  }
+
+  uint64_t request_id =
+      impl_->next_request_id.fetch_add(1, std::memory_order_relaxed);
+  if (request_id == 0) {
+    request_id =
+        impl_->next_request_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  std::shared_ptr<AsyncRuntime> runtime;
+  {
+    std::lock_guard<std::mutex> lock(impl_->runtime_mutex);
+    if (!impl_->runtime) {
+      Impl* impl_ptr = impl_.get();
+      impl_->runtime = std::make_shared<AsyncRuntime>(
+          impl_->use_xrpc, impl_->client_codec.get(),
+          [impl_ptr]() {
+            if (impl_ptr) {
+              impl_ptr->endpoint_stale.store(true, std::memory_order_release);
+            }
+          });
+    }
+    runtime = impl_->runtime;
+  }
+  if (!runtime) {
+    return fail_now(RpcErrorCode::kInternalError, "async runtime unavailable");
+  }
+
+  if (auto* our_controller = dynamic_cast<Controller*>(controller)) {
+    std::weak_ptr<AsyncRuntime> weak_runtime = runtime;
+    our_controller->SetCancelHandler([weak_runtime, request_id]() {
+      if (auto rt = weak_runtime.lock()) rt->Cancel(request_id);
+    });
+  }
+
+  auto pending = std::make_shared<PendingRequest>(request_id, deadline,
+                                                  std::move(callback));
+  pending->request_message.version =
+      impl_->use_xrpc ? ProtocolVersion::kXRpc : ProtocolVersion::kLegacy;
+  pending->request_message.request_id = request_id;
+  pending->request_message.service_name = service;
+  pending->request_message.method_name = method_name;
+  pending->request_message.body = std::move(body);
+  pending->request_message.content_type = ContentType::kProtobuf;
+  pending->request_message.content_encoding = ContentEncoding::kNone;
+  pending->request_message.message_type = MessageType::kRequest;
+  pending->request_message.stream_type = StreamType::kUnary;
+  pending->request_message.stream_id = 0;
+  pending->request_message.timeout = timeout_ms;
+
+  pending->context.service_name = service;
+  pending->context.method_name = method_name;
+  pending->context.timeout_ms = timeout_ms;
+  pending->context.request_id = request_id;
+
+  runtime->Submit(pending, ip, port);
+  std::weak_ptr<AsyncRuntime> weak_runtime = runtime;
+  auto handle = std::make_shared<RpcCallHandle>(
+      request_id, [weak_runtime, request_id]() {
+        if (auto rt = weak_runtime.lock()) rt->Cancel(request_id);
+      });
+  return handle;
 }
 
 void RpcChannel::CallMethod(
@@ -375,183 +989,44 @@ void RpcChannel::CallMethod(
     ::google::protobuf::Message* response,
     ::google::protobuf::Closure* done) {
   ScopedTimer total(RuntimeStats::TOTAL);
-  DoneGuard done_guard(done);
-  Controller local_controller;
-  google::protobuf::RpcController* ctrl =
-      controller != nullptr ? controller : &local_controller;
 
-  if (method == nullptr || request == nullptr || response == nullptr ||
-      method->service() == nullptr) {
-    ctrl->SetFailed("invalid rpc arguments");
+  if (IsOnIoThread()) {
+    if (controller) {
+      controller->SetFailed(
+          "synchronous CallMethod must not block RpcChannel I/O thread");
+    }
+    if (done) done->Run();
     return;
   }
 
-  std::lock_guard<std::mutex> call_lock(_callMutex);
-  std::string service = method->service()->name();
-  std::string method_name_local = method->name();
-  service_name = service;
-  method_name = method_name_local;
-
-  uint32_t timeout_ms = LoadTimeoutMs();
-  auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-
-  std::string error;
-  if (!ensureConnected(service, method_name_local, deadline, error)) {
-    ctrl->SetFailed(error.empty() ? "connect server error" : error);
-    return;
-  }
-
-  std::string args_str;
-  {
-    ScopedTimer ser(RuntimeStats::SERIALIZE_REQ);
-    if (!request->SerializeToString(&args_str)) {
-      ctrl->SetFailed("serialize request fail");
-      return;
-    }
-  }
-
-  uint64_t request_id =
-      _nextRequestId.fetch_add(1, std::memory_order_relaxed);
-  if (request_id == 0) {
-    request_id = _nextRequestId.fetch_add(1, std::memory_order_relaxed);
-  }
-
-  ProtocolMessage req_msg;
-  req_msg.version = _useXrpcProtocol ? ProtocolVersion::kXRpc
-                                     : ProtocolVersion::kLegacy;
-  req_msg.request_id = request_id;
-  req_msg.service_name = service;
-  req_msg.method_name = method_name_local;
-  req_msg.body = std::move(args_str);
-  req_msg.content_type = ContentType::kProtobuf;
-  req_msg.content_encoding = ContentEncoding::kNone;
-  req_msg.message_type = MessageType::kRequest;
-  req_msg.stream_type = StreamType::kUnary;
-  req_msg.stream_id = 0;
-  req_msg.timeout = timeout_ms;
-
-  ClientContext ctx;
-  ctx.service_name = service;
-  ctx.method_name = method_name_local;
-  ctx.timeout_ms = timeout_ms;
-  ctx.request_id = request_id;
-
-  std::string wire_data;
-  {
-    ScopedTimer enc(RuntimeStats::ENCODE_REQ);
-    NoncontiguousBuffer encoded;
-    int enc_ret = _clientCodec->ZeroCopyEncode(ctx, req_msg, encoded);
-    if (enc_ret != xrpc::kCodecOk) {
-      ctrl->SetFailed("encode request error, code=" +
-                      std::to_string(enc_ret));
-      return;
-    }
-    wire_data = encoded.ToString();
-  }
-
-  std::vector<char> frame_buf;
-  {
-    ScopedTimer io(RuntimeStats::NET_IO);
-    if (m_clientfd < 0) {
-      ctrl->SetFailed("connection closed");
-      return;
-    }
-    if (!SendAll(m_clientfd, wire_data.data(), wire_data.size(), deadline,
-                 error)) {
-      closeConnection(true);
-      ctrl->SetFailed(error.empty() ? "send error" : error);
-      return;
-    }
-
-    if (_useXrpcProtocol) {
-      char raw_header[kFixedHeaderSize];
-      if (!RecvExact(m_clientfd, raw_header, kFixedHeaderSize, deadline,
-                     error)) {
-        closeConnection(true);
-        ctrl->SetFailed(error.empty() ? "recv response header error" : error);
-        return;
-      }
-      FixedHeader fh;
-      std::memcpy(&fh, raw_header, kFixedHeaderSize);
-      fh.NToH();
-      auto validation = ValidateFixedHeader(fh, false);
-      if (!validation.ok) {
-        closeConnection(true);
-        ctrl->SetFailed("invalid response frame header");
-        return;
-      }
-      frame_buf.resize(fh.total_size);
-      std::memcpy(frame_buf.data(), raw_header, kFixedHeaderSize);
-      size_t remaining = fh.total_size - kFixedHeaderSize;
-      if (remaining > 0) {
-        if (!RecvExact(m_clientfd, frame_buf.data() + kFixedHeaderSize,
-                       remaining, deadline, error)) {
-          closeConnection(true);
-          ctrl->SetFailed(error.empty() ? "recv response body error" : error);
-          return;
+  auto waiter = std::make_shared<SyncWaiter>();
+  auto callback = [response, controller, done, waiter](const RpcReply& reply) {
+    if (!reply.status.ok()) {
+      if (controller) {
+        std::string message = reply.status.message;
+        if (message.empty()) {
+          message = RpcErrorCodeName(reply.status.code);
         }
+        controller->SetFailed(message);
       }
-    } else {
-      uint32_t total_len_be = 0;
-      if (!RecvExact(m_clientfd, reinterpret_cast<char*>(&total_len_be), 4,
-                     deadline, error)) {
-        closeConnection(true);
-        ctrl->SetFailed(error.empty() ? "recv response length error" : error);
-        return;
-      }
-      uint32_t total_len = ntohl(total_len_be);
-      if (total_len > kMaxFrameSize) {
-        closeConnection(true);
-        ctrl->SetFailed("response too large");
-        return;
-      }
-      frame_buf.resize(4 + static_cast<size_t>(total_len));
-      std::memcpy(frame_buf.data(), &total_len_be, 4);
-      if (total_len > 0 &&
-          !RecvExact(m_clientfd, frame_buf.data() + 4, total_len, deadline,
-                     error)) {
-        closeConnection(true);
-        ctrl->SetFailed(error.empty() ? "recv response body error" : error);
-        return;
-      }
+    } else if (response != nullptr &&
+               !response->ParseFromString(reply.body)) {
+      if (controller) controller->SetFailed("parse response error");
     }
-  }
+    if (done != nullptr &&
+        !waiter->done_called.exchange(true, std::memory_order_acq_rel)) {
+      done->Run();
+    }
+    {
+      std::lock_guard<std::mutex> lock(waiter->mutex);
+      waiter->complete = true;
+    }
+    waiter->cv.notify_all();
+  };
 
-  ProtocolMessage resp_msg;
-  {
-    ScopedTimer dec(RuntimeStats::DECODE_RES);
-    NoncontiguousBuffer resp_buf(frame_buf.data(), frame_buf.size());
-    ClientContextPtr ctx_ptr = std::make_shared<ClientContext>(ctx);
-    int dec_ret = _clientCodec->ZeroCopyDecode(ctx_ptr, resp_buf, resp_msg);
-    if (dec_ret != xrpc::kCodecOk) {
-      closeConnection(true);
-      ctrl->SetFailed("decode response error, code=" +
-                      std::to_string(dec_ret));
-      return;
-    }
-  }
+  StartAsyncCallRaw(method, request, std::chrono::milliseconds(0), controller,
+                    std::move(callback));
 
-  if (_useXrpcProtocol && resp_msg.request_id != request_id) {
-    closeConnection(true);
-    ctrl->SetFailed("response request_id mismatch");
-    return;
-  }
-  if (resp_msg.ret_code != 0) {
-    std::string message = "rpc error code=" + std::to_string(resp_msg.ret_code);
-    if (!resp_msg.error_msg.empty()) {
-      message += ": " + resp_msg.error_msg;
-    }
-    ctrl->SetFailed(message);
-    return;
-  }
-
-  {
-    ScopedTimer des(RuntimeStats::DESERIALIZE_RES);
-    if (!response->ParseFromString(resp_msg.body)) {
-      closeConnection(true);
-      ctrl->SetFailed("parse response error");
-      return;
-    }
-  }
+  std::unique_lock<std::mutex> lock(waiter->mutex);
+  waiter->cv.wait(lock, [&] { return waiter->complete; });
 }

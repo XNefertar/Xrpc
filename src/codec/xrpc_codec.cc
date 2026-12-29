@@ -23,6 +23,7 @@ using xrpc::IsValidContentType;
 using xrpc::IsValidMessageType;
 using xrpc::IsValidStreamType;
 using xrpc::ValidateFixedHeader;
+using xrpc::PeekFixedHeader;
 using xrpc::kCodecIncomplete;
 using xrpc::kCodecInvalidMagic;
 using xrpc::kCodecOk;
@@ -52,27 +53,6 @@ class XRpcClientCodec : public ClientCodec {
 };
 
 namespace {
-
-int PeekFixedHeader(const NoncontiguousBuffer& in, FixedHeader& fh) {
-  if (in.ReadableBytes() < kFixedHeaderSize) {
-    return kCodecIncomplete;
-  }
-  uint16_t buf16 = 0;
-  uint32_t buf32 = 0;
-  if (in.Peek(&buf16, 2, 0) != 2) return kCodecIncomplete;
-  fh.magic = ntohs(buf16);
-  if (in.Peek(&fh.type, 1, 2) != 1) return kCodecIncomplete;
-  if (in.Peek(&fh.stream_type, 1, 3) != 1) return kCodecIncomplete;
-  if (in.Peek(&buf32, 4, 4) != 4) return kCodecIncomplete;
-  fh.total_size = ntohl(buf32);
-  if (in.Peek(&buf16, 2, 8) != 2) return kCodecIncomplete;
-  fh.header_size = ntohs(buf16);
-  if (in.Peek(&buf32, 4, 10) != 4) return kCodecIncomplete;
-  fh.stream_id = ntohl(buf32);
-  if (in.Peek(&fh.reserved, 2, 14) != 2) return kCodecIncomplete;
-  return kCodecOk;
-}
-
 
 std::string NormalizeServiceName(const std::string& func_name, size_t slash) {
   if (slash == std::string::npos || slash == 0) return "";

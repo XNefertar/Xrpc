@@ -997,7 +997,7 @@ P0 阶段不要求完成 Future/Promise/多路复用，但要求同步路径可�
 
 ## 9. P0 实施记录（2026-12-29）
 
-> 状态说明：本节记录第一阶段审查后已落地的 P0 修复；后续阶段（异步 Runtime、业务线程池、完整服务治理）仍为规划中。
+> 状态说明：本节记录第一阶段审查后已落地的 P0 修复；异步 Runtime 的 Phase 3 实施记录见第 10 节；业务线程池、完整服务治理仍为规划中。
 
 ### 9.1 已完成并验证
 
@@ -1041,3 +1041,37 @@ ctest --test-dir build --output-on-failure
 - ZK 会话过期恢复、重连退避、重新注册和 Watch 重建属于后续阶段；P0 已消除悬空 Watch 回调与析构竞态。
 - 服务端业务若永远不调用 `done`，其请求上下文会在连接关闭时保留到业务回调或服务端停止；这是为避免异步业务访问已释放 request/response 而采取的保守策略，后续需结合服务端 Deadline/取消机制完成超时清理。
 - 本次未运行全量 Fuzz、TSan 和性能 Benchmark；不得将本记录解释为性能提升结论。
+
+
+---
+
+## 10. Phase 3 异步 Runtime 实施记录（2026-12-29）
+
+### 10.1 已完成并验证
+
+| 能力 | 状态 | 实现摘要 | 主要位置 |
+|---|---|---|---|
+| PendingRequest 与请求状态机 | **已实现 / 已验证** | 独立 `PendingRequest` 上下文保存 request_id、绝对 Deadline、请求元信息与一次性回调；`CREATED -> DISPATCHED -> COMPLETED/TIMED_OUT/CANCELLED/FAILED`，CAS 保证只完成一次 | `src/include/xrpc/rpc/pending_request.h`、`src/rpc/pending_request.cc` |
+| Future / Promise | **已实现 / 已验证** | 新增 `Future<T>` / `Promise<T>`，支持 `Wait/WaitFor/Get/Then/Cancel`；框架错误通过 `RpcStatus` 与 `RpcErrorCode` 传递 | `src/include/xrpc/rpc/future.h`、`src/include/xrpc/rpc/status.h` |
+| 异步 RPC 接口 | **已实现 / 已验证** | `RpcChannel::CallMethodAsync<Response>` 返回 `Future<Response>`；保留 Protobuf `RpcChannel::CallMethod`；同步 `CallMethod` 基于异步 Runtime 封装并拒绝在 Channel I/O 线程内阻塞等待 | `src/include/xrpc/rpc/channel.h`、`src/rpc/channel.cc` |
+| 客户端多路复用与关联 | **已实现 / 已验证** | 每 Channel 独立 I/O 线程 + 非阻塞 socket + poll + wake pipe；XRpc 按 request_id 匹配并校验响应，重复/未知/超时后迟到响应安全丢弃；连接断开清理全部 PendingRequest；Legacy 保持 FIFO 兼容匹配 | `src/rpc/channel.cc` |
+| Deadline 全链路传递 | **已实现 / 已验证** | 客户端入口创建 `steady_clock` 绝对 Deadline，服务发现/connect/发送/接收/超时扫描共享剩余时间；服务端将请求 timeout 转为 Controller Deadline 并设置 EventLoop 超时定时器 | `src/rpc/channel.cc`、`src/rpc/controller.cc`、`src/rpc/server.cc` |
+| 取消机制 | **已部分实现 / 已验证** | `Future::Cancel`、`RpcChannel::CancelRequest`、`Controller::StartCancel` 提供协作式取消；服务端超时触发取消状态与 `DEADLINE_EXCEEDED`；尚未发送显式 Cancel 协议帧 | `src/rpc/channel.cc`、`src/rpc/controller.cc` |
+| 服务端超时生命周期 | **已实现 / 已验证（单元/集成范围有限）** | 超时响应发送后保留 ServerCallContext 直到异步业务调用 done 或服务端停止，避免业务继续访问已释放 request/response | `src/rpc/server.cc` |
+
+### 10.2 新增测试与验证结果
+
+- 新增 `tests/test_future.cc`、`tests/test_pending_request.cc`、`tests/test_channel_async.cc`。
+- Debug CTest：6/6 通过。
+- ASan + UBSan CTest：6/6 通过。
+- TSan CTest：6/6 通过。
+- 手工端到端验证：真实 `RpcServer` 上 Legacy/XRpc 同步与异步调用各 5/5 成功。
+
+### 10.3 已知限制
+
+- 每 Channel 一个 I/O 线程；连接池/共享 EventLoop 尚未实现。
+- ZK 模式首次异步调用在调用方线程执行服务发现，会阻塞调用方直到发现完成或 Deadline 超时。
+- 客户端超时不会发送显式 Cancel 协议帧，服务端依赖请求 timeout 自行判断 Deadline。
+- Legacy 协议无 request_id，乱序响应无法精确关联。
+- 服务端业务仍在 IO 线程执行；Worker 线程池与背压属于 Phase 4。
+- 未执行性能 Benchmark，不宣称性能提升。
